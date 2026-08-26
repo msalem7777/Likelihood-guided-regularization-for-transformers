@@ -396,15 +396,82 @@ def build_study(study: str) -> list[RunSpec]:
                     ])
 
     elif study == "warmstart":
-        # The paper protocol uses 71 total epochs: 1 pilot epoch followed by
-        # 70 likelihood-guided Ising epochs. Vary the warm-start duration while
-        # holding the total 71-epoch training budget fixed.
+        # Fixed-total-budget warm-start sensitivity study.
+        #
+        # IMPORTANT:
+        # The first 15 entries deliberately preserve the exact ordering of the
+        # original warm-start matrix:
+        #
+        #   seeds       = 0, 1, 2, 3, 4
+        #   pilot       = 1, 5, 10 epochs
+        #   Ising       = 70, 66, 61 epochs
+        #   total       = 71 epochs
+        #
+        # Existing run_000.csv ... run_014.csv therefore remain valid and can
+        # be reused without rerunning them.
+        #
+        # The new 20- and 50-epoch warm starts are appended only after all
+        # original entries. They receive matrix indices 15 ... 24.
+        #
+        # This design answers:
+        #   "With a fixed 71-epoch training budget, how sensitive are the final
+        #    accuracy and thresholded sparsity to allocation between the
+        #    warm-start and likelihood-guided Ising phases?"
         for seed in range(5):
             for pilot_epochs in (1, 5, 10):
                 specs.append(RunSpec(
-                    study, "cifar100", 15_000, seed,
+                    study,
+                    "cifar100",
+                    15_000,
+                    seed,
                     pilot_epochs=pilot_epochs,
                     ising_epochs=71 - pilot_epochs,
+                ))
+
+        # Append the two new, more extreme warm-start conditions without
+        # changing any of the existing matrix indices above.
+        #
+        #   pilot=20 -> Ising=51 -> total=71
+        #   pilot=50 -> Ising=21 -> total=71
+        for seed in range(5):
+            for pilot_epochs in (20, 50):
+                specs.append(RunSpec(
+                    study,
+                    "cifar100",
+                    15_000,
+                    seed,
+                    pilot_epochs=pilot_epochs,
+                    ising_epochs=71 - pilot_epochs,
+                ))
+
+    elif study == "warmstart_fixed_ising":
+        # Fixed-Ising-duration warm-start sensitivity study.
+        #
+        # Here every condition receives the same 70 likelihood-guided Ising
+        # epochs. Only the amount of warm-start training before the Ising phase
+        # changes.
+        #
+        # Unlike the fixed-budget study above, the total number of training
+        # epochs therefore changes:
+        #
+        #   pilot=1  + Ising=70 -> total=71
+        #   pilot=5  + Ising=70 -> total=75
+        #   pilot=10 + Ising=70 -> total=80
+        #   pilot=20 + Ising=70 -> total=90
+        #   pilot=50 + Ising=70 -> total=120
+        #
+        # This design separates sensitivity to the warm-start initialization
+        # from the reduction in Ising training that necessarily occurs in the
+        # fixed-71-epoch design.
+        for seed in range(5):
+            for pilot_epochs in (1, 5, 10, 20, 50):
+                specs.append(RunSpec(
+                    study,
+                    "cifar100",
+                    15_000,
+                    seed,
+                    pilot_epochs=pilot_epochs,
+                    ising_epochs=70,
                 ))
 
     elif study == "sensitivity":
@@ -548,6 +615,7 @@ def parse_args() -> argparse.Namespace:
             "efficiency",
             "efficiency_missing_datasets",
             "warmstart",
+            "warmstart_fixed_ising",
             "sensitivity",
             "sparse_vd",
         ),
