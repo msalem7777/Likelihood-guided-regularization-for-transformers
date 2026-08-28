@@ -39,17 +39,83 @@ torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
 
-def all_binary_masks_for_all_d(D, S, device):
+def _final_layer_grouped_keep_prob(final_layer, device):
+    """Return the current posterior keep probability for each final-layer input coordinate.
+
+    The historical final-layer estimator uses one Bernoulli mask coordinate per
+    penultimate feature ``d`` and applies that same sampled coordinate to every
+    output-class weight ``W[:, d]``. For compatibility with the rest of the
+    implementation, the final layer may store its dropout probability as a
+    replicated ``(C, D)`` tensor. Collapse that replicated storage back to the
+    underlying ``(D,)`` grouped posterior before Monte Carlo sampling.
+    """
+    D = final_layer.mean_weight.shape[1]
+
+    if final_layer.custom_mask_prob is None:
+        drop_prob = torch.full(
+            (D,),
+            float(final_layer.p),
+            device=device,
+            dtype=final_layer.mean_weight.dtype,
+        )
+    else:
+        stored_drop_prob = final_layer.custom_mask_prob.detach().to(
+            device=device,
+            dtype=final_layer.mean_weight.dtype,
+        )
+
+        if stored_drop_prob.ndim == 1:
+            if stored_drop_prob.shape[0] != D:
+                raise ValueError(
+                    "Final-layer 1D dropout probability has unexpected shape: "
+                    f"{tuple(stored_drop_prob.shape)}; expected ({D},)."
+                )
+            drop_prob = stored_drop_prob
+        elif stored_drop_prob.ndim == 2:
+            if stored_drop_prob.shape[1] != D:
+                raise ValueError(
+                    "Final-layer 2D dropout probability has unexpected shape: "
+                    f"{tuple(stored_drop_prob.shape)}; expected (*, {D})."
+                )
+            # The final-layer estimator historically broadcasts one D-vector
+            # across classes. Mean-collapse preserves that representation while
+            # remaining robust to tiny numerical differences between rows.
+            drop_prob = stored_drop_prob.mean(dim=0)
+        else:
+            raise ValueError(
+                "Final-layer dropout probability must be 1D or 2D; got "
+                f"shape {tuple(stored_drop_prob.shape)}."
+            )
+
+    if not torch.all(torch.isfinite(drop_prob)):
+        raise RuntimeError(
+            "Final-layer posterior dropout probabilities contain NaNs or Infs."
+        )
+    if torch.any(drop_prob < 0) or torch.any(drop_prob > 1):
+        raise RuntimeError(
+            "Final-layer posterior dropout probabilities must lie in [0, 1]."
+        )
+
+    return 1.0 - drop_prob
+
+
+def all_binary_masks_for_all_d(D, S, device, keep_prob):
     """
     Returns:
     - masks_keep_all: (D, S, D)  (coordinate d forced to 1 in slice [d])
     - masks_drop_all: (D, S, D)  (coordinate d forced to 0 in slice [d];
                                   identical to masks_keep_all elsewhere)
     """
-    # One draw for all coordinates, then overwrite the diagonal coordinate
-    # per slice. Off-diagonal entries remain i.i.d. Bernoulli(0.5); clone()
-    # preserves the shared-draw property between keep and drop.
-    masks_keep_all = torch.bernoulli(torch.full((D, S, D), 0.5, device=device))
+    if keep_prob.shape != (D,):
+        raise ValueError(
+            f"keep_prob must have shape ({D},), got {tuple(keep_prob.shape)}."
+        )
+
+    # One posterior draw for all grouped final-layer coordinates, then
+    # overwrite the tested coordinate per slice. The same sampled non-tested
+    # coordinates are reused in each paired keep/drop evaluation.
+    posterior_keep = keep_prob.view(1, 1, D).expand(D, S, D)
+    masks_keep_all = torch.bernoulli(posterior_keep)
     d_idx = torch.arange(D, device=device)
     masks_keep_all[d_idx, :, d_idx] = 1.0
 
@@ -86,9 +152,18 @@ def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_d
             # per-example CE, *no penalties* (recommended)
             loss_orig = -F.cross_entropy(logits, targets, reduction='none')  # (B,)
 
-        # Compute masks if not provided (fallback mode)
+        # Compute masks if not provided (fallback mode). The final-layer
+        # variational object is grouped by input coordinate d, exactly as in
+        # the historical estimator: one sampled length-D mask is shared across
+        # all C output logits.
         if masks_keep_all is None or masks_drop_all is None:
-            masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(D, S=mc_samples, device=A.device)  # (D, M, D)
+            keep_prob = _final_layer_grouped_keep_prob(final_layer, A.device)
+            masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(
+                D,
+                S=mc_samples,
+                device=A.device,
+                keep_prob=keep_prob,
+            )  # (D, M, D)
 
         M = masks_keep_all.shape[1]
 
@@ -169,8 +244,24 @@ def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_d
 
         delta_term = np.log(dropconnect_delta / (1 - dropconnect_delta))
 
+        # One final-layer mask coordinate d controls the whole class column
+        # W[:, d]. Under the shared-sigma implementation, the retained-minus-
+        # dropped Gaussian KL for that grouped coordinate is
+        #
+        #   Delta K_d = sum_c W[c,d]^2 / (2 sigma^2).
+        #
+        # ``dropout_prob`` is stored as (C,D) for compatibility with BBBLinear,
+        # so broadcast the grouped Delta K_d back across classes after computing
+        # the single D-vector coordinate update.
+        sigma = float(np.exp(final_layer.posterior_log_std))
+        grouped_delta_kl = W.square().sum(dim=0) / (2.0 * sigma * sigma)  # (D,)
+
         # Final dropout prob (stabilized)
-        logits_out = -2 * (0.5 * loss_diff) + delta_term
+        logits_out = (
+            -loss_diff
+            + delta_term
+            + grouped_delta_kl.unsqueeze(0)
+        )
         logits_out = torch.nan_to_num(logits_out, nan=0.0, posinf=20.0, neginf=-20.0)  # stabilize
 
         dropout_prob = torch.sigmoid(logits_out)
@@ -453,11 +544,11 @@ class VisionTransformerTrainer:
         # Create a list of optimizers for each model
         # Sparse VD already supplies its Bayesian KL regularizer. Applying the
         # repo's ordinary L2 weight decay as well would change that baseline.
-        weight_decay = (
-            0.0
-            if getattr(self.args, 'method', None) == 'sparse_vd'
-            else self.args.kl_pen
-        )
+        # The revised Ising objective also carries its Gaussian KL explicitly,
+        # so Ising must not additionally use optimizer L2 weight decay.
+        is_sparse_vd = getattr(self.args, 'method', None) == 'sparse_vd'
+        is_ising = getattr(self.args, 'ising_epochs', 0) > 0
+        weight_decay = 0.0 if (is_sparse_vd or is_ising) else self.args.kl_pen
         model_optim = [
             optim.Adam(
                 model.parameters(),
@@ -539,6 +630,48 @@ class VisionTransformerTrainer:
                 )
                 kl_weight = getattr(self, '_sparse_vd_kl_weight', 1.0)
                 total_loss = total_loss + kl_weight * kl / self.train_len
+
+            # Revised Ising weight objective under the shared-sigma
+            # simplification:
+            #
+            #   CE_mean + (1/N) sum_r pi_r m_r^2 / (2 sigma^2).
+            #
+            # BBBLinear stores drop probabilities, hence pi_r = 1 - p_drop,r.
+            # For the final layer the historical grouped mask probability is
+            # replicated across classes; summing this per-weight expression is
+            # numerically identical to pi_d * ||m[:,d]||^2/(2 sigma^2).
+            if (
+                model is not None
+                and getattr(self.args, 'method', None) != 'sparse_vd'
+                and getattr(self.args, 'ising_epochs', 0) > 0
+                and self.current_epoch == 'ising'
+            ):
+                gaussian_kl = predictions.new_zeros(())
+
+                for module in model.modules():
+                    if not isinstance(module, BBBLinear):
+                        continue
+
+                    sigma = float(np.exp(module.posterior_log_std))
+
+                    if module.custom_mask_prob is not None:
+                        keep_prob = 1.0 - module.custom_mask_prob.to(
+                            device=module.mean_weight.device,
+                            dtype=module.mean_weight.dtype,
+                        )
+                    else:
+                        keep_prob = torch.full_like(
+                            module.mean_weight,
+                            1.0 - float(module.p),
+                        )
+
+                    gaussian_kl = gaussian_kl + (
+                        keep_prob
+                        * module.mean_weight.square()
+                        / (2.0 * sigma * sigma)
+                    ).sum()
+
+                total_loss = total_loss + gaussian_kl / self.train_len
             
             return total_loss
 
@@ -1036,7 +1169,16 @@ class VisionTransformerTrainer:
                     act = self.layer_inputs[(model, final_layer_name)]   # shape [B*T, D]
 
                     D = final_layer.mean_weight.shape[1]
-                    masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(D, getattr(self.args, 'mc_samples', 128), device=act.device)  # (D, M, D)
+                    final_layer_keep_prob = _final_layer_grouped_keep_prob(
+                        final_layer,
+                        act.device,
+                    )
+                    masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(
+                        D,
+                        getattr(self.args, 'mc_samples', 128),
+                        device=act.device,
+                        keep_prob=final_layer_keep_prob,
+                    )  # (D, M, D)
 
                     penultimate_act = act.detach()
 
