@@ -37,6 +37,9 @@ ADDTL_FT     = 0
 DROPOUT      = 0.0
 DROPCONN     = 0.1                        # dropconnect_delta (external field)
 P_BAYES      = 0.0                        # Bayesian layer drop prob
+POSTERIOR_LOG_STD = -4.0                  # log(sigma_q): variational sampling scale
+PRIOR_REFERENCE_N = 300                   # N0 used only to calibrate one fixed prior
+PRIOR_REFERENCE_WEIGHT_DECAY = 1e-6      # lambda0 from historical Adam L2 penalty
 NUM_WORKERS  = 4                          # 0 in notebooks; 4 local; 8 on ARC
 SPLIT_SEED_FOLLOWS_RUN = True             # True: partition varies per seed; False: fixed 42
 
@@ -75,9 +78,15 @@ def build_args(dataset, ising_type, val_split, seed):
         dropout           = DROPOUT,
         dropconnect_delta = DROPCONN,
         p_bayes           = P_BAYES,
+        posterior_log_std = POSTERIOR_LOG_STD,
+        prior_reference_n = PRIOR_REFERENCE_N,
+        prior_reference_weight_decay = PRIOR_REFERENCE_WEIGHT_DECAY,
         batch_size        = 20,
         learning_rate     = 1e-3,
-        kl_pen            = 1e-6,
+        # Retained for conventional baselines and for historical provenance.
+        # The Ising trainer does NOT pass this as optimizer weight decay; it
+        # uses PRIOR_REFERENCE_WEIGHT_DECAY only to calibrate fixed sigma_p.
+        kl_pen            = PRIOR_REFERENCE_WEIGHT_DECAY,
         patience          = 100,
         lambda_weight1    = 1e-6,
         lambda_weight2    = 1e-6,
@@ -134,9 +143,15 @@ def run_one(cfg):
     eval_accuracies = trainer.evaluate(return_metrics=True)
     flat["final_test_accuracy"] = eval_accuracies[0] if isinstance(eval_accuracies, list) else eval_accuracies
 
+    prior_variance = 1.0 / (PRIOR_REFERENCE_N * PRIOR_REFERENCE_WEIGHT_DECAY)
     flat.update(dataset=dataset, ising_type=ising_type,
                 val_split=val_split, run_idx=run_idx,
                 split_seed=args.split_seed,
+                posterior_log_std=POSTERIOR_LOG_STD,
+                prior_reference_n=PRIOR_REFERENCE_N,
+                prior_reference_weight_decay=PRIOR_REFERENCE_WEIGHT_DECAY,
+                prior_variance=prior_variance,
+                prior_std=prior_variance ** 0.5,
                 elapsed_sec=round(elapsed, 2),
                 peak_gpu_gib=round(peak_gib, 2),
                 resid_gpu_gib=round(curr_gib, 2))

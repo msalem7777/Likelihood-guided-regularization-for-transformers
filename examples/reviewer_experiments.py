@@ -192,6 +192,8 @@ def build_args(spec: RunSpec, output_root: Path) -> Namespace:
         dropconnect_delta=spec.dropconnect_delta,
         p_bayes=p_bayes,
         posterior_log_std=spec.posterior_log_std,
+        prior_reference_n=300,
+        prior_reference_weight_decay=1e-6,
         batch_size=batch_size,
         learning_rate=learning_rate,
         kl_pen=1e-6,

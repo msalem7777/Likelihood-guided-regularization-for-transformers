@@ -44,6 +44,7 @@ def _paper_reference_fast_compute(
     epsilon,
     masks_keep_all,
     masks_drop_all,
+    prior_variance,
 ):
     """Expanded reference for the intended paired-mask Monte Carlo method."""
     with torch.no_grad():
@@ -125,7 +126,15 @@ def _paper_reference_fast_compute(
                 dtype=activations.dtype,
             )
         )
-        output_logits = -2.0 * (0.5 * loss_difference) + delta_term
+        if prior_variance <= 0:
+            raise ValueError("prior_variance must be positive")
+
+        grouped_delta_kl = weights.square().sum(dim=0) / (2.0 * prior_variance)
+        output_logits = (
+            -loss_difference
+            + delta_term
+            + grouped_delta_kl.unsqueeze(0)
+        )
         output_logits = torch.nan_to_num(
             output_logits,
             nan=0.0,
@@ -166,6 +175,11 @@ def smoke_fast_compute_equivalence():
     final_layer = _FinalLayer(weights)
     dropconnect_delta = 0.1
     epsilon = 1e-9
+    prior_reference_n = 300
+    prior_reference_weight_decay = 1e-6
+    prior_variance = 1.0 / (
+        prior_reference_n * prior_reference_weight_decay
+    )
 
     expected = _paper_reference_fast_compute(
         final_layer,
@@ -175,6 +189,7 @@ def smoke_fast_compute_equivalence():
         epsilon,
         masks_keep_all,
         masks_drop_all,
+        prior_variance,
     )
     actual = fast_compute_weight_dropout(
         final_layer=final_layer,
@@ -185,6 +200,7 @@ def smoke_fast_compute_equivalence():
         masks_keep_all=masks_keep_all,
         masks_drop_all=masks_drop_all,
         mc_samples=monte_carlo_samples,
+        prior_variance=prior_variance,
     )
 
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
@@ -240,6 +256,7 @@ def smoke_fast_compute_equivalence():
         epsilon,
         altered_keep_masks,
         altered_drop_masks,
+        prior_variance,
     )
     altered_actual = fast_compute_weight_dropout(
         final_layer=final_layer,
@@ -251,6 +268,7 @@ def smoke_fast_compute_equivalence():
         masks_drop_all=altered_drop_masks,
         mc_samples=monte_carlo_samples,
         debug_checks=True,
+        prior_variance=prior_variance,
     )
 
     torch.testing.assert_close(
@@ -332,12 +350,13 @@ def smoke_orthogonal_penalty_identity():
 
 
 def smoke_complete_reviewer_matrix():
-    """All six reviewer studies must still contain exactly 380 runs."""
+    """The current seven reviewer studies must contain exactly 415 runs."""
     expected_counts = {
         'cifar100_variance': 20,
         'efficiency': 51,
         'efficiency_missing_datasets': 240,
-        'warmstart': 15,
+        'warmstart': 25,
+        'warmstart_fixed_ising': 25,
         'sensitivity': 18,
         'sparse_vd': 36,
     }
@@ -347,7 +366,7 @@ def smoke_complete_reviewer_matrix():
         for study in expected_counts
     }
     assert observed_counts == expected_counts
-    assert sum(observed_counts.values()) == 380
+    assert sum(observed_counts.values()) == 415
 
 
 def smoke_paper_training_order_source():
