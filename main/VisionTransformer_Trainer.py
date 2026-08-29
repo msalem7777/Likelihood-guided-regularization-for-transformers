@@ -116,7 +116,7 @@ def all_binary_masks_for_all_d(D, S, device, keep_prob):
     masks_drop_all[d_idx, :, d_idx] = 0.0
     return masks_keep_all, masks_drop_all
 
-def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_delta=0.5, epsilon=1e-9, *, use_penalties=False, full_criterion=None, masks_keep_all=None, masks_drop_all=None, mc_samples=128, debug_checks=False, prior_variance=None):
+def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_delta=0.5, epsilon=1e-9, *, use_penalties=False, full_criterion=None, masks_keep_all=None, masks_drop_all=None, mc_samples=128, debug_checks=False, prior_variance=None, train_len=None,):
 
     """
     Computes dropout probabilities for all weights in final linear layer
@@ -240,7 +240,7 @@ def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_d
             raise ValueError(
                 "fast_compute_weight_dropout requires a positive finite prior_variance."
             )
-        grouped_delta_kl = W.square().sum(dim=0) / (2.0 * prior_variance)  # (D,)
+        grouped_delta_kl = W.square().sum(dim=0) / (2.0 * prior_variance * train_len)  # (D,)
 
         # loss_diff = L_keep - L_drop.  This function returns DROP
         # probabilities, hence the likelihood evidence is negated and the
@@ -1218,6 +1218,7 @@ class VisionTransformerTrainer:
                             masks_drop_all=masks_drop_all,
                             mc_samples = getattr(self.args, 'mc_samples', 128),
                             prior_variance=self._ising_prior_variance(),
+                            train_len=self.train_len,
                         )
 
                     mask_list.append(mask)                  # keep mask for later
