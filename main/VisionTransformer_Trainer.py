@@ -92,6 +92,70 @@ def _final_layer_grouped_keep_prob(final_layer, device):
     return 1.0 - drop_prob
 
 
+def _final_layer_full_keep_prob(final_layer, device):
+    """Return one posterior keep probability per final-layer weight.
+
+    In full mode the final classification layer has one Bernoulli selection
+    variable for every class-specific connection:
+
+        xi[c, d] ~ Bernoulli(pi[c, d])
+
+    where final_layer.mean_weight has shape (C, D).
+
+    A legacy/grouped run may have stored only a length-D probability vector.
+    In that case we expand it across classes so an old checkpoint can still
+    initialize the full mode. Once full-mode updates begin, the stored
+    probability matrix is naturally (C, D).
+    """
+    C, D = final_layer.mean_weight.shape
+
+    if final_layer.custom_mask_prob is None:
+        drop_prob = torch.full(
+            (C, D),
+            float(final_layer.p),
+            device=device,
+            dtype=final_layer.mean_weight.dtype,
+        )
+    else:
+        stored_drop_prob = final_layer.custom_mask_prob.detach().to(
+            device=device,
+            dtype=final_layer.mean_weight.dtype,
+        )
+
+        if stored_drop_prob.ndim == 1:
+            if stored_drop_prob.shape[0] != D:
+                raise ValueError(
+                    "Final-layer 1D dropout probability has unexpected shape: "
+                    f"{tuple(stored_drop_prob.shape)}; expected ({D},)."
+                )
+            drop_prob = stored_drop_prob.unsqueeze(0).expand(C, D).clone()
+
+        elif stored_drop_prob.ndim == 2:
+            if stored_drop_prob.shape != (C, D):
+                raise ValueError(
+                    "Final-layer 2D dropout probability has unexpected shape: "
+                    f"{tuple(stored_drop_prob.shape)}; expected ({C}, {D})."
+                )
+            drop_prob = stored_drop_prob
+
+        else:
+            raise ValueError(
+                "Final-layer dropout probability must be 1D or 2D; got "
+                f"shape {tuple(stored_drop_prob.shape)}."
+            )
+
+    if not torch.all(torch.isfinite(drop_prob)):
+        raise RuntimeError(
+            "Final-layer posterior dropout probabilities contain NaNs or Infs."
+        )
+    if torch.any(drop_prob < 0) or torch.any(drop_prob > 1):
+        raise RuntimeError(
+            "Final-layer posterior dropout probabilities must lie in [0, 1]."
+        )
+
+    return 1.0 - drop_prob
+
+
 def all_binary_masks_for_all_d(D, S, device, keep_prob):
     """Return paired grouped masks with non-tested coordinates sampled from q(xi).
 
@@ -116,7 +180,44 @@ def all_binary_masks_for_all_d(D, S, device, keep_prob):
     masks_drop_all[d_idx, :, d_idx] = 0.0
     return masks_keep_all, masks_drop_all
 
-def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_delta=0.5, epsilon=1e-9, *, use_penalties=False, full_criterion=None, masks_keep_all=None, masks_drop_all=None, mc_samples=128, debug_checks=False, prior_variance=None, train_len=None,):
+
+def sample_full_final_layer_masks(C, D, S, device, keep_prob):
+    """Sample S complete C x D final-layer masks from the current posterior.
+
+    The same sampled states are reused as common random numbers for every
+    candidate keep/drop comparison. We do not materialize a separate full
+    C x D mask for every candidate weight, which would scale quadratically
+    in the number of final-layer connections.
+    """
+    if keep_prob.shape != (C, D):
+        raise ValueError(
+            f"keep_prob must have shape ({C}, {D}), "
+            f"got {tuple(keep_prob.shape)}."
+        )
+
+    posterior_keep = keep_prob.unsqueeze(0).expand(S, C, D)
+    return torch.bernoulli(posterior_keep)
+
+
+def fast_compute_weight_dropout(
+    final_layer,
+    activations,
+    targets,
+    dropconnect_delta=0.5,
+    epsilon=1e-9,
+    *,
+    use_penalties=False,
+    full_criterion=None,
+    masks_keep_all=None,
+    masks_drop_all=None,
+    full_masks=None,
+    mc_samples=128,
+    debug_checks=False,
+    prior_variance=None,
+    train_len=None,
+    final_layer_mask_mode="full",
+    candidate_chunk_size=64,
+):
 
     """
     Computes dropout probabilities for all weights in final linear layer
@@ -143,109 +244,321 @@ def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_d
         else:
             # per-example CE, *no penalties* (recommended)
             loss_orig = -F.cross_entropy(logits, targets, reduction='none')  # (B,)
-
-        # The final-layer variational object is grouped by input coordinate d.
-        # Non-tested coordinates are sampled from the current posterior q(xi),
-        # and the same draws are reused within every keep/drop pair.
-        if masks_keep_all is None or masks_drop_all is None:
-            keep_prob = _final_layer_grouped_keep_prob(final_layer, A.device)
-            masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(
-                D, S=mc_samples, device=A.device, keep_prob=keep_prob
-            )  # (D, M, D)
-
-        M = masks_keep_all.shape[1]
-
-        # For every tested coordinate d and Monte Carlo sample m, evaluate
-        # the complete masked logit:
+        # ------------------------------------------------------------------
+        # Final-layer mask granularity.
         #
-        # logits_keep[b,d,m,c]
-        #     = sum_k A[b,k] * W[c,k] * masks_keep_all[d,m,k]
+        # "full" (default): one Bernoulli variable xi[c,d] per output weight.
+        # "grouped": historical one-coordinate-per-column likelihood update.
         #
-        # The paired drop mask contains the same sampled values at every
-        # coordinate k != d, while coordinate d is forced from one to zero.
-        #
-        # Z[b,c,k] stores the contribution of coordinate k to class c.
-        Z = A.unsqueeze(1) * W.unsqueeze(0)                             # (B, C, D)
+        # The final layer has no downstream Ising structural field in either
+        # mode. Its posterior mask logits use only the baseline, direct
+        # likelihood contrast, and Gaussian KL contrast.
+        # ------------------------------------------------------------------
+        final_layer_mask_mode = str(final_layer_mask_mode).strip().lower()
 
-        # Binary masks satisfy mask^2 == mask. Flatten the candidate-coordinate
-        # and Monte Carlo axes so one matrix multiplication evaluates every
-        # complete masked logit without constructing the historical expanded
-        # B x D x M x D and C x D x M x D tensors.
-        masks_keep_flat = masks_keep_all.reshape(D * M, D)              # (D*M, D)
-        logits_keep = (
-            Z.reshape(B * C, D) @ masks_keep_flat.T
-        ).view(B, C, D, M).permute(0, 2, 3, 1)                          # (B, D, M, C)
-
-        # The paired drop mask differs only at coordinate d. Therefore,
-        # subtracting A[b,d] * W[c,d] from the keep logit is exactly equivalent
-        # to evaluating the complete paired drop mask with a second matrix
-        # multiplication.
-        tested_coordinate_contribution = (
-            Z.permute(0, 2, 1).unsqueeze(2)
-        )                                                               # (B, D, 1, C)
-        logits_drop = logits_keep - tested_coordinate_contribution      # (B, D, M, C)
-
-        if debug_checks:
-            diagonal_indices = torch.arange(D, device=A.device)
-            keep_diagonal = masks_keep_all[
-                diagonal_indices, :, diagonal_indices
-            ]
-            drop_diagonal = masks_drop_all[
-                diagonal_indices, :, diagonal_indices
-            ]
-
-            assert torch.all(keep_diagonal == 1.0), (
-                "Each keep mask must force its tested coordinate to one."
-            )
-            assert torch.all(drop_diagonal == 0.0), (
-                "Each drop mask must force its tested coordinate to zero."
+        if final_layer_mask_mode not in {"full", "grouped"}:
+            raise ValueError(
+                "final_layer_mask_mode must be either 'full' or 'grouped'; "
+                f"got {final_layer_mask_mode!r}."
             )
 
-            mask_difference = masks_keep_all - masks_drop_all
-            expected_difference = torch.zeros_like(mask_difference)
-            expected_difference[
-                diagonal_indices, :, diagonal_indices
-            ] = 1.0
-            assert torch.equal(mask_difference, expected_difference), (
-                "Paired keep/drop masks must be identical outside the "
-                "tested coordinate."
+        if (
+            prior_variance is None
+            or not np.isfinite(prior_variance)
+            or prior_variance <= 0
+        ):
+            raise ValueError(
+                "fast_compute_weight_dropout requires a positive finite "
+                "prior_variance."
             )
 
-        targets_flat = targets.view(B, 1, 1).expand(-1, D, M).reshape(-1)
-
-        loss_keep = -F.cross_entropy(
-            logits_keep.reshape(-1, C),
-            targets_flat,
-            reduction='none',
-        ).view(B, D, M)
-        loss_drop = -F.cross_entropy(
-            logits_drop.reshape(-1, C),
-            targets_flat,
-            reduction='none',
-        ).view(B, D, M)
-
-        # Average the paired keep-versus-drop effect across the batch and the
-        # sampled configurations of every other mask coordinate.
-        delta = (loss_keep - loss_drop).mean(dim=0).mean(dim=1)         # (D,)
-
-        loss_diff = delta.unsqueeze(0).expand(C, D)
+        if train_len is None or not np.isfinite(train_len) or train_len <= 0:
+            raise ValueError(
+                "fast_compute_weight_dropout requires a positive finite "
+                "train_len."
+            )
 
         delta_term = np.log(dropconnect_delta / (1 - dropconnect_delta))
 
-        # One final-layer mask coordinate d controls the entire class column
-        # W[:, d].  The Gaussian KL penalty on the retained mean is governed
-        # by the PRIOR variance sigma_p^2, not by the posterior sampling
-        # variance sigma_q^2.
-        if prior_variance is None or not np.isfinite(prior_variance) or prior_variance <= 0:
-            raise ValueError(
-                "fast_compute_weight_dropout requires a positive finite prior_variance."
-            )
-        grouped_delta_kl = W.square().sum(dim=0) / (2.0 * prior_variance * train_len)  # (D,)
+        if final_layer_mask_mode == "grouped":
+            # Historical grouped final-layer update.
+            if masks_keep_all is None or masks_drop_all is None:
+                keep_prob = _final_layer_grouped_keep_prob(
+                    final_layer,
+                    A.device,
+                )
+                masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(
+                    D,
+                    S=mc_samples,
+                    device=A.device,
+                    keep_prob=keep_prob,
+                )
 
-        # loss_diff = L_keep - L_drop.  This function returns DROP
-        # probabilities, hence the likelihood evidence is negated and the
-        # retained-minus-dropped Gaussian KL cost is added.
-        logits_out = -loss_diff + delta_term + grouped_delta_kl.unsqueeze(0)
+            if masks_keep_all.ndim != 3:
+                raise ValueError(
+                    "Grouped final-layer keep masks must have shape (D, M, D)."
+                )
+            if masks_drop_all.shape != masks_keep_all.shape:
+                raise ValueError(
+                    "Grouped keep/drop mask tensors must have identical shapes."
+                )
+            if masks_keep_all.shape[0] != D or masks_keep_all.shape[2] != D:
+                raise ValueError(
+                    "Grouped final-layer masks have unexpected shape: "
+                    f"{tuple(masks_keep_all.shape)}; expected (D, M, D) "
+                    f"with D={D}."
+                )
+
+            M = masks_keep_all.shape[1]
+
+            # Z[b,c,k] stores coordinate k's contribution to class c.
+            Z = A.unsqueeze(1) * W.unsqueeze(0)  # (B, C, D)
+
+            masks_keep_flat = masks_keep_all.reshape(D * M, D)
+            logits_keep = (
+                Z.reshape(B * C, D) @ masks_keep_flat.T
+            ).view(B, C, D, M).permute(0, 2, 3, 1)  # (B, D, M, C)
+
+            tested_coordinate_contribution = (
+                Z.permute(0, 2, 1).unsqueeze(2)
+            )  # (B, D, 1, C)
+            logits_drop = logits_keep - tested_coordinate_contribution
+
+            if debug_checks:
+                diagonal_indices = torch.arange(D, device=A.device)
+
+                keep_diagonal = masks_keep_all[
+                    diagonal_indices, :, diagonal_indices
+                ]
+                drop_diagonal = masks_drop_all[
+                    diagonal_indices, :, diagonal_indices
+                ]
+
+                assert torch.all(keep_diagonal == 1.0), (
+                    "Each grouped keep mask must force its tested coordinate "
+                    "to one."
+                )
+                assert torch.all(drop_diagonal == 0.0), (
+                    "Each grouped drop mask must force its tested coordinate "
+                    "to zero."
+                )
+
+                mask_difference = masks_keep_all - masks_drop_all
+                expected_difference = torch.zeros_like(mask_difference)
+                expected_difference[
+                    diagonal_indices, :, diagonal_indices
+                ] = 1.0
+
+                assert torch.equal(mask_difference, expected_difference), (
+                    "Grouped paired masks must be identical outside the "
+                    "tested coordinate."
+                )
+
+            targets_flat = (
+                targets.view(B, 1, 1)
+                .expand(-1, D, M)
+                .reshape(-1)
+            )
+
+            loss_keep = -F.cross_entropy(
+                logits_keep.reshape(-1, C),
+                targets_flat,
+                reduction="none",
+            ).view(B, D, M)
+
+            loss_drop = -F.cross_entropy(
+                logits_drop.reshape(-1, C),
+                targets_flat,
+                reduction="none",
+            ).view(B, D, M)
+
+            delta = (loss_keep - loss_drop).mean(dim=0).mean(dim=1)  # (D,)
+            loss_diff = delta.unsqueeze(0).expand(C, D)
+
+            grouped_delta_kl = (
+                W.square().sum(dim=0)
+                / (2.0 * prior_variance * train_len)
+            )  # (D,)
+
+            logits_out = (
+                -loss_diff
+                + delta_term
+                + grouped_delta_kl.unsqueeze(0)
+            )
+
+        else:
+            # Full C x D final-layer update.
+            if full_masks is None:
+                keep_prob = _final_layer_full_keep_prob(
+                    final_layer,
+                    A.device,
+                )
+                full_masks = sample_full_final_layer_masks(
+                    C=C,
+                    D=D,
+                    S=mc_samples,
+                    device=A.device,
+                    keep_prob=keep_prob,
+                )
+
+            if full_masks.ndim != 3:
+                raise ValueError(
+                    "Full final-layer masks must have shape (M, C, D)."
+                )
+            if full_masks.shape[1:] != (C, D):
+                raise ValueError(
+                    "Full final-layer masks have unexpected shape: "
+                    f"{tuple(full_masks.shape)}; expected (M, {C}, {D})."
+                )
+            if not torch.all(torch.isfinite(full_masks)):
+                raise RuntimeError(
+                    "Full final-layer masks contain NaNs or Infs."
+                )
+            if torch.any(full_masks < 0) or torch.any(full_masks > 1):
+                raise RuntimeError(
+                    "Full final-layer masks must contain Bernoulli states "
+                    "in [0, 1]."
+                )
+
+            M = full_masks.shape[0]
+
+            candidate_chunk_size = int(candidate_chunk_size)
+            if candidate_chunk_size <= 0:
+                raise ValueError(
+                    "candidate_chunk_size must be a positive integer."
+                )
+
+            # Compute all M complete sampled posterior logits once.
+            masked_weights = W.unsqueeze(0) * full_masks  # (M, C, D)
+            logits_base = torch.einsum(
+                "bd,mcd->bmc",
+                A,
+                masked_weights,
+            )  # (B, M, C)
+
+            candidate_classes = torch.arange(
+                C,
+                device=A.device,
+            ).repeat_interleave(D)
+            candidate_features = torch.arange(
+                D,
+                device=A.device,
+            ).repeat(C)
+
+            num_candidates = C * D
+            delta_flat = torch.empty(
+                num_candidates,
+                device=A.device,
+                dtype=W.dtype,
+            )
+
+            for start_idx in range(
+                0,
+                num_candidates,
+                candidate_chunk_size,
+            ):
+                end_idx = min(
+                    start_idx + candidate_chunk_size,
+                    num_candidates,
+                )
+
+                c_idx = candidate_classes[start_idx:end_idx]
+                d_idx = candidate_features[start_idx:end_idx]
+                K = end_idx - start_idx
+
+                # Current sampled state of each tested connection.
+                base_state = full_masks[:, c_idx, d_idx]  # (M, K)
+
+                # Contribution of candidate (c,d) to class-c logit.
+                contribution = (
+                    A[:, d_idx]
+                    * W[c_idx, d_idx].unsqueeze(0)
+                )  # (B, K)
+
+                base_tested_logits = logits_base[:, :, c_idx]  # (B, M, K)
+
+                # Force tested xi[c,d] to one or zero while preserving all
+                # other sampled mask coordinates exactly.
+                keep_tested_logits = (
+                    base_tested_logits
+                    + (1.0 - base_state).unsqueeze(0)
+                    * contribution.unsqueeze(1)
+                )
+                drop_tested_logits = (
+                    base_tested_logits
+                    - base_state.unsqueeze(0)
+                    * contribution.unsqueeze(1)
+                )
+
+                scatter_index = (
+                    c_idx.view(1, 1, K, 1)
+                    .expand(B, M, K, 1)
+                )
+
+                targets_candidate = (
+                    targets.view(B, 1, 1)
+                    .expand(B, M, K)
+                    .reshape(-1)
+                )
+
+                # KEEP likelihood.
+                logits_candidate = (
+                    logits_base.unsqueeze(2)
+                    .expand(B, M, K, C)
+                    .clone()
+                )
+                logits_candidate.scatter_(
+                    dim=-1,
+                    index=scatter_index,
+                    src=keep_tested_logits.unsqueeze(-1),
+                )
+                log_likelihood_keep = -F.cross_entropy(
+                    logits_candidate.reshape(-1, C),
+                    targets_candidate,
+                    reduction="none",
+                ).view(B, M, K)
+                del logits_candidate
+
+                # DROP likelihood.
+                logits_candidate = (
+                    logits_base.unsqueeze(2)
+                    .expand(B, M, K, C)
+                    .clone()
+                )
+                logits_candidate.scatter_(
+                    dim=-1,
+                    index=scatter_index,
+                    src=drop_tested_logits.unsqueeze(-1),
+                )
+                log_likelihood_drop = -F.cross_entropy(
+                    logits_candidate.reshape(-1, C),
+                    targets_candidate,
+                    reduction="none",
+                ).view(B, M, K)
+                del logits_candidate
+
+                delta_flat[start_idx:end_idx] = (
+                    log_likelihood_keep
+                    - log_likelihood_drop
+                ).mean(dim=(0, 1))
+
+            loss_diff = delta_flat.view(C, D)
+
+            # Per-connection retained-minus-dropped Gaussian KL:
+            #
+            #   Delta K[c,d] / N
+            #     = m[c,d]^2 / (2 sigma_prior^2 N)
+            delta_kl = (
+                W.square()
+                / (2.0 * prior_variance * train_len)
+            )
+
+            # Function returns DROP probabilities.
+            logits_out = (
+                -loss_diff
+                + delta_term
+                + delta_kl
+            )
         logits_out = torch.nan_to_num(logits_out, nan=0.0, posinf=20.0, neginf=-20.0)  # stabilize
 
         dropout_prob = torch.sigmoid(logits_out)
@@ -262,6 +575,114 @@ def fast_compute_weight_dropout(final_layer, activations, targets, dropconnect_d
         # dropout_prob = 1 - 1 / (1 + torch.exp(-2 * (0.5 * loss_diff) + delta_term + epsilon))  # (C, D)
 
         return dropout_prob.detach()
+
+
+def smoke_test_final_layer_mask_modes(device=None):
+    """Smoke-test full C x D and legacy grouped final-layer updates.
+
+    Zero activations make every retained-vs-dropped likelihood difference
+    exactly zero. Therefore the expected probabilities are analytically known
+    from the Gaussian KL term alone.
+    """
+
+    class _DummyFinalLayer:
+        def __init__(self, mean_weight):
+            self.mean_weight = mean_weight
+            self.custom_mask_prob = None
+            self.p = 0.25
+
+    if device is None:
+        device = torch.device("cpu")
+    else:
+        device = torch.device(device)
+
+    torch.manual_seed(12345)
+
+    C, D, B = 3, 4, 2
+
+    W = torch.tensor(
+        [
+            [0.10, 0.20, 0.30, 0.40],
+            [0.50, 0.60, 0.70, 0.80],
+            [0.90, 1.00, 1.10, 1.20],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+
+    final_layer = _DummyFinalLayer(W)
+    A = torch.zeros(B, D, dtype=torch.float32, device=device)
+    targets = torch.tensor([0, 2], dtype=torch.long, device=device)
+
+    prior_variance = 2.5
+    train_len = 10
+    dropconnect_delta = 0.5
+
+    full_prob = fast_compute_weight_dropout(
+        final_layer=final_layer,
+        activations=A,
+        targets=targets,
+        dropconnect_delta=dropconnect_delta,
+        mc_samples=8,
+        prior_variance=prior_variance,
+        train_len=train_len,
+        final_layer_mask_mode="full",
+        candidate_chunk_size=3,
+    )
+
+    expected_full_prob = torch.sigmoid(
+        W.square() / (2.0 * prior_variance * train_len)
+    )
+
+    assert full_prob.shape == (C, D)
+    assert torch.allclose(
+        full_prob,
+        expected_full_prob,
+        atol=1e-6,
+        rtol=1e-6,
+    ), "Full-mode per-weight KL smoke test failed."
+
+    grouped_prob = fast_compute_weight_dropout(
+        final_layer=final_layer,
+        activations=A,
+        targets=targets,
+        dropconnect_delta=dropconnect_delta,
+        mc_samples=8,
+        prior_variance=prior_variance,
+        train_len=train_len,
+        final_layer_mask_mode="grouped",
+    )
+
+    expected_grouped_prob = torch.sigmoid(
+        W.square().sum(dim=0)
+        / (2.0 * prior_variance * train_len)
+    ).unsqueeze(0).expand(C, D)
+
+    assert grouped_prob.shape == (C, D)
+    assert torch.allclose(
+        grouped_prob,
+        expected_grouped_prob,
+        atol=1e-6,
+        rtol=1e-6,
+    ), "Grouped column-KL smoke test failed."
+    assert torch.equal(grouped_prob[0], grouped_prob[1])
+    assert torch.equal(grouped_prob[1], grouped_prob[2])
+
+    try:
+        fast_compute_weight_dropout(
+            final_layer=final_layer,
+            activations=A,
+            targets=targets,
+            prior_variance=prior_variance,
+            train_len=train_len,
+            final_layer_mask_mode="invalid",
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid final_layer_mask_mode was accepted.")
+
+    print("PASS: final-layer mask smoke tests (full CxD + grouped).")
 
 
 def exact_hessian_diag(loss, param, block_size=1024):
@@ -349,6 +770,7 @@ class VisionTransformerTrainer:
             "prior_reference_weight_decay": None,
             "prior_variance": None,
             "prior_std": None,
+            "final_layer_mask_mode": None,
         }
 
     def get_run_stats(self):
@@ -1064,6 +1486,30 @@ class VisionTransformerTrainer:
             
         epsilon = 1e-9  # Small constant for numerical stability
         
+
+        # Final-layer mask granularity.
+        #
+        # "full" is the default: one posterior Bernoulli variable per
+        # final-layer connection, producing a C x D probability matrix.
+        #
+        # "grouped" preserves the historical direct-likelihood calculation.
+        # Existing drivers need not define this argument; missing means full.
+        final_layer_mask_mode = str(
+            getattr(
+                self.args,
+                "final_layer_mask_mode",
+                "full",
+            )
+        ).strip().lower()
+
+        if final_layer_mask_mode not in {"full", "grouped"}:
+            raise ValueError(
+                "args.final_layer_mask_mode must be 'full' or 'grouped'; "
+                f"got {final_layer_mask_mode!r}."
+            )
+
+        print(f"Final-layer mask mode: {final_layer_mask_mode}")
+
         train_data_normal, train_loader_normal = self._get_data(flag = 'train') 
         vali_data_normal, vali_loader_normal = self._get_data(flag = 'val')
         test_data_normal, test_loader_normal = self._get_data(flag = 'test')
@@ -1182,15 +1628,28 @@ class VisionTransformerTrainer:
                     act = self.layer_inputs[(model, final_layer_name)]   # shape [B*T, D]
 
                     D = final_layer.mean_weight.shape[1]
-                    final_layer_keep_prob = _final_layer_grouped_keep_prob(
-                        final_layer, act.device
-                    )
-                    masks_keep_all, masks_drop_all = all_binary_masks_for_all_d(
-                        D,
-                        getattr(self.args, 'mc_samples', 128),
-                        device=act.device,
-                        keep_prob=final_layer_keep_prob,
-                    )  # (D, M, D)
+
+                    # Grouped mode retains the historical D-coordinate paired
+                    # masks. Full mode samples C x D posterior masks inside
+                    # fast_compute_weight_dropout().
+                    masks_keep_all = None
+                    masks_drop_all = None
+
+                    if final_layer_mask_mode == "grouped":
+                        final_layer_keep_prob = (
+                            _final_layer_grouped_keep_prob(
+                                final_layer,
+                                act.device,
+                            )
+                        )
+                        masks_keep_all, masks_drop_all = (
+                            all_binary_masks_for_all_d(
+                                D,
+                                getattr(self.args, "mc_samples", 128),
+                                device=act.device,
+                                keep_prob=final_layer_keep_prob,
+                            )
+                        )  # (D, M, D)
 
                     penultimate_act = act.detach()
 
@@ -1209,16 +1668,30 @@ class VisionTransformerTrainer:
                         saliency_scores[final_layer_name] = deda[final_layer_name].clone().detach()
                     
                     mask = fast_compute_weight_dropout(
-                            final_layer   = final_layer,       # GPU weights
-                            activations   = penultimate_act,   # GPU activations
-                            targets       = batch_y,           # GPU labels
-                            dropconnect_delta = getattr(self.args, 'dropconnect_delta', 0.5),    # External Field Parameter
-                            epsilon       = epsilon,
+                            final_layer=final_layer,
+                            activations=penultimate_act,
+                            targets=batch_y,
+                            dropconnect_delta=getattr(
+                                self.args,
+                                'dropconnect_delta',
+                                0.5,
+                            ),
+                            epsilon=epsilon,
                             masks_keep_all=masks_keep_all,
                             masks_drop_all=masks_drop_all,
-                            mc_samples = getattr(self.args, 'mc_samples', 128),
+                            mc_samples=getattr(
+                                self.args,
+                                'mc_samples',
+                                128,
+                            ),
                             prior_variance=self._ising_prior_variance(),
                             train_len=self.train_len,
+                            final_layer_mask_mode=final_layer_mask_mode,
+                            candidate_chunk_size=getattr(
+                                self.args,
+                                'final_layer_candidate_chunk_size',
+                                64,
+                            ),
                         )
 
                     mask_list.append(mask)                  # keep mask for later
@@ -1534,4 +2007,5 @@ class VisionTransformerTrainer:
         self._run_stats["prior_variance"] = prior_variance
         self._run_stats["prior_std"] = float(np.sqrt(prior_variance))
 
+        self._run_stats["final_layer_mask_mode"] = final_layer_mask_mode
         return self.models
