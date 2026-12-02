@@ -476,7 +476,76 @@ def build_study(study: str) -> list[RunSpec]:
                     ising_epochs=70,
                 ))
 
+    elif study == "warmstart_cifar10":
+
+        # Revised fixed-total-budget warm-start sensitivity study:
+
+        # CIFAR-10, N=5000, five matched seeds, total budget fixed at 71 epochs.
+
+        for seed in range(5):
+
+            for pilot_epochs in (1, 5, 10, 20, 50):
+
+                specs.append(RunSpec(
+
+                    study,
+
+                    "cifar10",
+
+                    5_000,
+
+                    seed,
+
+                    pilot_epochs=pilot_epochs,
+
+                    ising_epochs=71 - pilot_epochs,
+
+                    fine_tune_epochs=0,
+
+                    dropconnect_delta=0.5,
+
+                    posterior_log_std=-4.0,
+
+                ))
+
+
+
+    elif study == "warmstart_cifar10_fixed_ising":
+
+        # Revised fixed-Ising-duration warm-start sensitivity study:
+
+        # CIFAR-10, N=5000, five matched seeds, 70 Ising epochs per condition.
+
+        for seed in range(5):
+
+            for pilot_epochs in (1, 5, 10, 20, 50):
+
+                specs.append(RunSpec(
+
+                    study,
+
+                    "cifar10",
+
+                    5_000,
+
+                    seed,
+
+                    pilot_epochs=pilot_epochs,
+
+                    ising_epochs=70,
+
+                    fine_tune_epochs=0,
+
+                    dropconnect_delta=0.5,
+
+                    posterior_log_std=-4.0,
+
+                ))
+
+
+
     elif study == "sensitivity":
+
         # One-factor-at-a-time sensitivity around the reported default (delta=.5, log sigma=-4).
         configs = [
             (0.1, -4.0),
@@ -618,6 +687,8 @@ def parse_args() -> argparse.Namespace:
             "efficiency_missing_datasets",
             "warmstart",
             "warmstart_fixed_ising",
+            "warmstart_cifar10",
+            "warmstart_cifar10_fixed_ising",
             "sensitivity",
             "sparse_vd",
         ),

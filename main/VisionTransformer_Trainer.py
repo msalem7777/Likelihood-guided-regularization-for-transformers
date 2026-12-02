@@ -25,6 +25,9 @@ from transformer_layers.bbb_linear import BBBLinear
 from transformer_layers.sparse_vd_linear import SparseVDLinear
 from data_loader.dataloader_master import To3Channels, get_vit_dataloaders
 from utils.early_stopping import EarlyStopping
+from utils.ising_structure import (
+    expected_mask_sparsity, scale_structural_field, structural_multiplier,
+)
 from utils.learning_rate import adjust_learning_rate
 from utils.metrics import metric, MAE, MSE, RMSE, MAPE, MSPE, LGLOSS, ACCRCY, multiclass_calibration_metrics
 from utils.sparse_vd import (
@@ -1510,6 +1513,12 @@ class VisionTransformerTrainer:
 
         print(f"Final-layer mask mode: {final_layer_mask_mode}")
 
+        # Preserve historical behavior unless the ablation explicitly selects another arm.
+        structural_arm = getattr(self.args, "ising_structural_arm", "legacy")
+        structural_multiplier(structural_arm)
+        if hasattr(self.args, "ising_structural_arm"):
+            print(f"Structural Ising arm: {structural_arm}")
+
         train_data_normal, train_loader_normal = self._get_data(flag = 'train') 
         vali_data_normal, vali_loader_normal = self._get_data(flag = 'val')
         test_data_normal, test_loader_normal = self._get_data(flag = 'test')
@@ -1795,7 +1804,10 @@ class VisionTransformerTrainer:
                                     L1_mat = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1)
                                     saliency_score = torch.zeros_like(L1_mat.t())
                                     
-                                a_i_tensor = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1) + 0.5*saliency_score.t()
+                                # Both ordinary and Q/K/V branches feed this same field.
+                                structural_field = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1)
+                                structural_field = scale_structural_field(structural_field, structural_arm)
+                                a_i_tensor = structural_field + 0.5*saliency_score.t()
                                 # L_minus_1_dropout_probs = 1 - 1 / (1 + torch.exp(-2 * a_i_tensor + np.log(self.args.dropconnect_delta/(1-self.args.dropconnect_delta)) + epsilon))
                                 
                                 # Compute stable dropout probs (still sigmoid-like function)
@@ -2008,4 +2020,17 @@ class VisionTransformerTrainer:
         self._run_stats["prior_std"] = float(np.sqrt(prior_variance))
 
         self._run_stats["final_layer_mask_mode"] = final_layer_mask_mode
+
+        # Ablation-only diagnostics: preserve the historical output schema otherwise.
+        if hasattr(self.args, "ising_structural_arm") and self.args.ising_epochs > 0:
+            import json
+            expected, total, layers = expected_mask_sparsity(self.models[0])
+            if total != self._run_stats["total_potential"]:
+                raise RuntimeError("Averaged-mask count differs from total_potential")
+            self._run_stats["structural_multiplier"] = structural_multiplier(structural_arm)
+            self._run_stats["split_seed"] = int(self.args.split_seed)
+            self._run_stats["posterior_expected_dropped"] = expected
+            self._run_stats["posterior_expected_dropped_pct"] = 100.0 * expected / total
+            self._run_stats["posterior_layer_sparsity_json"] = json.dumps(layers, sort_keys=True)
+
         return self.models
