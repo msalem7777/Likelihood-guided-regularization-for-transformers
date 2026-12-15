@@ -1,261 +1,280 @@
 # Likelihood-Guided Regularization in Attention-Based Models
 
-A PyTorch implementation of **likelihood-guided variational Ising regularization** for Vision
-Transformers (ViTs). The method learns *task-adaptive*, per-weight dropout probabilities directly
-from the likelihood instead of fixing them by hand, and in doing so yields (i) structured sparsity /
-pruning, (ii) a posterior over network connections, and (iii) calibrated predictive uncertainty — at
-no extra cost beyond ordinary backpropagation.
+A PyTorch implementation of **likelihood-guided variational Ising regularization** for Vision Transformers (ViTs), accompanying the paper *Likelihood-guided Regularization in Attention-Based Models* by Mohamed Salem and Inyoung Kim.
 
-This repository accompanies the paper *"Likelihood-guided Regularization in Attention-Based Models"*
-(Salem & Kim). It reproduces every experiment in the paper on MNIST, Fashion-MNIST, CIFAR-10, and
-CIFAR-100.
+Unlike fixed-probability dropout and DropConnect, the proposed method learns a posterior retention probability for each regularized connection using predictive likelihood information and a backward structured Ising field. It represents uncertainty in both continuous weights and network connectivity, and induces probabilistic sparsity. The manuscript studies from-scratch training in data-limited regimes on MNIST, Fashion-MNIST, CIFAR-10 and CIFAR-100, with comparisons against Bayesian Dropout, Bayesian DropConnect and Sparse Variational Dropout.
 
 <p align="center">
-  <img src="./figs/LBRT.png" height="520" alt="Model architecture" />
-  <br>
-  <b>Figure 1.</b> Two-stage attention with layer-to-layer backpropagation of the Ising dropout
-  masks. Masks are learned from the likelihood at the final layer, then propagated backward through
-  the network according to inter-layer connectivity strength.
+  <img src="https://raw.githubusercontent.com/msalem7777/Likelihood-guided-regularization-for-transformers/8bf708c76a5978173e4d03129669103f56ea0790/figs/LBRT.png" width="850" alt="Schematic of backward likelihood-guided Ising mask updates alongside weight backpropagation" />
 </p>
 
----
-
-## The idea in one paragraph
-
-Standard dropout / DropConnect zero out weights with a *fixed* probability. We instead treat each
-weight's keep/drop indicator as a **binary selection variable** $\xi_{j',j}\in\lbrace 0,1\rbrace$ with its own
-posterior, and place a **spike-and-slab prior** on the weight conditioned on that indicator. The
-selection posterior is written as an **Ising model** whose external field is the weight's *saliency*
-— how much the training loss changes when that weight is removed. Weights that don't matter get
-dropped; weights that do get kept. Because the saliency term is exactly the Optimal-Brain-Damage /
-Levenberg–Marquardt Hessian approximation, it falls out of the normal backward pass for free.
-
----
-
-## Method / math
-
-Notation: $\mathbf{W}$ = all layer weights, $\boldsymbol{\xi}$ = per-weight binary selection mask,
-$\mathcal D=\lbrace y_n,\mathbf X_n\rbrace_{n=1}^N$ = data.
-
-### 1. Spike-and-slab prior, indexed by the selection mask
-
-Each weight is drawn from one of two Gaussians depending on its selection variable:
-
-$$
-p(\mathbf W \mid \boldsymbol\xi) = \prod_{j,j'} \xi_{j,j'} \mathcal N(\mathbf W; 0,\sigma_1^2) + (1-\xi_{j,j'}) \mathcal N(\mathbf W; 0,\sigma_2^2), \qquad \sigma_1^2 < \sigma_2^2 .
-$$
-
-The **spike** ($\sigma_1^2$) pins dropped weights near zero; the **slab** ($\sigma_2^2$) lets kept
-weights move freely. Unlike a single global mixing weight $\pi$, here $\xi_{j,j'}$ is *per weight*.
-
-> **Code:** `transformer_layers/bbb_linear.py :: BBBLinear`. The variational mean is `mean_weight`
-> ($\mathbf M$ in the paper); `log_std_weight` is frozen at $\log\sigma \approx -4$. `forward()`
-> samples the slab (`noisy_mean`) vs. spike (`sampled_weights`) according to the mask.
-
-### 2. Variational objective (ELBO)
-
-We approximate the intractable joint posterior $p(\mathbf W,\boldsymbol\xi\mid\mathbf X,\mathbf y)$
-with $q(\mathbf W\mid\boldsymbol\xi) q(\boldsymbol\xi)$ and maximize the ELBO. After a one-sample
-Monte-Carlo estimate of both integrals, the training objective is
-
-$$
-\min_{q} -\sum_{n}\log p(y_n \mid \mathbf X_n,\widehat{\mathbf W},\widehat{\boldsymbol\xi}) \quad + \quad \mathbb{KL}\big(q(\mathbf W\mid\widehat{\boldsymbol\xi}) \parallel p(\mathbf W\mid\boldsymbol\xi)\big) \quad + \quad \mathbb{KL}\big(q(\boldsymbol\xi) \parallel p(\boldsymbol\xi)\big).
-$$
-
-The first term is ordinary cross-entropy on a masked forward pass; the KL on weights is folded into
-weight decay (`kl_pen`); the KL on $\boldsymbol\xi$ is what the Ising posterior below optimizes.
-
-> **Code:** the CE + penalty terms live in `VisionTransformerTrainer._select_criterion`; `kl_pen`
-> is passed as Adam `weight_decay` in `_select_optimizer`.
-
-### 3. The backward Ising posterior for the masks
-
-The selection posterior for the weight connecting node $j$ (layer $l$) to node $j'$ (layer $l{+}1$)
-is a logistic (Ising) form:
-
-$$
-q(\xi^{(l)}_{j',j}=1)= \left[1+\exp\left(-2 \frac{\sum_{j''}w_{j'',j'}^2 \mathbb{E}_q[\xi^{(l+1)}_{j'',j'}]}{\sum_{j''}w_{j'',j'}^2} -(L_j^{+}-L_j^{-})-\log\tfrac{\delta}{1-\delta}\right)\right]^{-1}.
-$$
-
-Two forces set each mask probability:
-
-- **Coupling term** (the ratio of squared outgoing weights weighted by the *next* layer's expected
-  masks): a weight is more likely kept if it feeds into kept downstream units. This is the "Ising"
-  interaction and is what makes the scheme **backward-looking** — a departure from prior forward
-  Ising-dropout work.
-- **External field** $L_j^{+}-L_j^{-}$: the change in log-likelihood from keeping vs. dropping the
-  weight (its *saliency*), plus a tunable field $\delta$ (`dropconnect_delta`) that biases the
-  baseline keep rate. $\delta=0.5$ is unbiased; $\delta=0.1$ gives a $\approx 0.9$ keep probability.
-
-> **Code:** the final-layer probabilities are computed in closed form by
-> `fast_compute_weight_dropout` (fully vectorized over all weights and MC mask samples). The
-> backward propagation of masks to earlier layers — including the Q/K/V attention-triplet
-> aggregation — is the reversed `named_parameters()` walk inside `train()` (`L_minus_1_connec`).
-
-### 4. Saliency without extra passes (OBD / Levenberg–Marquardt)
-
-Evaluating $L_j^{+}-L_j^{-}$ exactly needs $2^{|\boldsymbol\xi|}$ forward passes. Instead we
-Taylor-expand the loss around the current optimum (Optimal Brain Damage):
-
-$$
-L_j^{+}-L_j^{-} \approx \tfrac{\partial^2 L}{\partial w_{j',j}^2} = \tfrac{\partial^2 L}{\partial a_{j'}^2} x_j^2,
-$$
-
-and propagate the Hessian diagonal with the **Levenberg–Marquardt** recursion, which drops all
-$f''(\cdot)$ terms so the saliency comes along with normal backprop at no additional cost.
-
-> **Code:** three selectable estimators via `ising_type`:
-> | `ising_type` | External field source |
-> |---|---|
-> | `LM_saliency_scores` | Levenberg–Marquardt backprop approximation (paper default, cheapest) |
-> | `diag_saliency_scores` | exact Hessian diagonal via batched HVPs (`exact_hessian_diag`) |
-> | `no_saliency_scores` | Ising coupling only, saliency set to 0 (ablation) |
-
-### 5. Three-phase training schedule
-
-| Phase | Epochs (arg) | What happens |
-|---|---|---|
-| **pilot** | `train_epochs` | Standard training with $\boldsymbol\xi=\mathbf 1$; learns the variational means $\mathbf M$. |
-| **ising** | `ising_epochs` | Each step: compute saliency, sample masks from the Ising posterior, apply them, backprop. |
-| **fine-tuning** | `addtl_ft` | Freeze the averaged/thresholded mask, restore ordinary dropout, fine-tune. |
-
-After the Ising phase completes, the per-batch posterior dropout probabilities are averaged and retained
-for posterior prediction. `drop_thresh` (default 0.5) is used to report the corresponding hard-threshold
-pruning count; the thresholded mask is a sparsity summary rather than a replacement for the averaged
-posterior probabilities.
-
-### 6. Prediction & uncertainty
-
-MAP prediction and credible intervals come from $T$ stochastic forward passes:
-
-$$
-\hat y \approx \tfrac1T\sum_{t=1}^{T} f_{\widehat{\mathbf W}_t,\widehat{\boldsymbol\xi}_t}(\mathbf X),
-$$
-
-with predictive uncertainty read off as quantiles of the $T$ passes.
-
-> **Code:** `predict_mc_posterior_weight_sampling_quantiles` (MC weight + mask resampling,
-> per-class mean/quantiles, predictive entropy); `predict_with_probs` for the deterministic
-> softmax; `evaluate` for point accuracy.
-
----
-
-## Repository structure
-
-```
-Likelihood-guided-regularization-for-transformers/
-├── transformer_layers/            # Model building blocks
-│   ├── bbb_linear.py              #   BBBLinear: spike-and-slab variational linear layer;
-│   │                             #   the atom every model below is built from
-│   ├── bbb_ViT.py                 #   ViT assembled from BBBLinear (attention, encoder, full model)
-│   ├── attention_pooling.py       #   DEPRECATED — attention-pooling head, unused by the current
-│   │                             #   ViT; retained for reuse, warns on instantiation
-│   └── sin_embeddings.py          #   DEPRECATED — sinusoidal positional embeddings, unused (the
-│                                 #   ViT learns its patch embedding instead); warns on call
-│
-├── main/
-│   └── VisionTransformer_Trainer.py   # The trainer: saliency, Ising mask backprop,
-│                                      #   3-phase schedule, MC-posterior prediction
-│                                      #   (one file — these pieces change as a unit)
-│
-├── data_loader/
-│   ├── dataloader_master.py       # get_vit_dataloaders: seeded train/val/test splits;
-│   │                             #   called by the trainer's _get_data / _get_data_ising
-│   └── __init__.py                # exposes get_vit_dataloaders / To3Channels
-│
-├── utils/                         # Helpers consumed by the trainer
-│   ├── early_stopping.py          #   EarlyStopping — used in train() to checkpoint per phase and
-│   │                             #   halt the pilot/fine-tune phases (kept always-on during ising)
-│   ├── learning_rate.py           #   adjust_learning_rate — called at each epoch end in train()
-│   │                             #   to apply the chosen step schedule (lradj type1..type7)
-│   ├── metrics.py                 #   ACCRCY/LGLOSS/metric — used by _calc_accuracy and evaluate
-│   └── preprocessing.py           #   DEPRECATED — StandardScaler + arg/string helpers, unused by
-│                                 #   the ViT pipeline; retained for reuse, warns on use
-│
-├── examples/
-│   └── bulk_experiments_canonical.py  # ⭐ Canonical sweep runner — edit its CONFIG block and run;
-│                                     #   the single entry point for reproducing the experiments
-│
-├── figs/LBRT.png                  # Architecture figure (used at the top of this README)
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Environment
-
-```
-Python  >= 3.9
-torch   >= 1.11        # exact-Hessian path uses torch.autograd.grad(is_grads_batched=True)
-torchvision
-numpy, pandas, scipy, scikit-learn, matplotlib, tqdm
-```
-
-Install:
-
-```bash
-pip install -r requirements.txt
-```
-
-> **Note:** the trainer disables TF32 (`allow_tf32 = False`) so results are bit-comparable across
-> GPU generations and against a CPU reference. Leave this on when reproducing paper numbers.
-
----
-
-## Data
-
-Datasets are downloaded once into per-dataset folders at the repo root
-(`./mnist`, `./fashionmnist`, `./cifar10`, `./cifar100`). The canonical runner fetches the requested
-dataset automatically on first run via `ensure_data`, which calls the corresponding `torchvision`
-constructor with `download=True` (idempotent — nothing is re-downloaded if already present). No
-manual download step is needed.
-
----
+*Illustration of backward mask propagation alongside weight optimization. The diagram is schematic; the equations below specify the revised prior and objective, and the built-in ViT uses mean pooling of patch representations.*
 
 ## Quick start
 
-Install dependencies, then train one model with a configurable number of encoder blocks:
+Install the dependencies in a Python environment with a compatible PyTorch and torchvision installation:
 
 ```bash
 pip install -r requirements.txt
 python examples/train_vit.py --dataset mnist --depth 4 --train-samples 300 --pilot-epochs 1 --ising-epochs 2 --output ~/lgr_example
 ```
 
-The example downloads data if needed, uses a GPU when available, saves both inference checkpoints,
-and evaluates the minimum-validation-loss checkpoint. Use `--help` for architecture and training options.
-Outputs remain local. For a quick synthetic check, run `python tests/smoke_ising_modules.py`.
+The example downloads the dataset if necessary, selects a GPU when available, trains one model and saves both the validation-selected and final-epoch inference checkpoints. It restores the validation-selected checkpoint for test evaluation. Use a new output directory for each fit. The example is a short demonstration, not a manuscript experiment.
 
-### Custom models
+For all architecture and training options:
 
-The trainer accepts `VisionTransformerTrainer(args, model=my_model)`. An Ising-enabled model implements
-`ising_groups()` to return its Bayesian linear modules in forward order. Parallel projections are grouped
-in a tuple; the final member is the LM representative and all members contribute to the structural field.
-The built-in ViT supports arbitrary encoder depth. The trainer validates the declared grouped-chain
-structure rather than inferring it from names. General arbitrary branching graphs are not inferred.
+```bash
+python examples/train_vit.py --help
+```
 
-### Paper reproduction
+| Option | Meaning |
+| --- | --- |
+| `--depth` | Number of transformer encoder blocks (any nonnegative integer, subject to memory). |
+| `--embed-dim`, `--num-heads`, `--patch-size` | Embedding width, attention heads and image patch size. |
+| `--train-samples` | Number of training observations; validation and held-out test partitions are disjoint. |
+| `--pilot-epochs`, `--ising-epochs` | Warm-start and likelihood-guided training durations. |
+| `--delta` | Baseline **drop** probability, not a fixed realized sparsity level. |
+| `--posterior-log-std` | Log standard deviation of the variational Gaussian components (default `-4`). |
+| `--mc-samples` | Number of paired mask draws used to estimate the final-layer likelihood contrast. |
+| `--seed`, `--device`, `--data-root`, `--output` | Random seed, compute device, dataset location and local output directory. |
 
-The exact manuscript implementation is tagged `neural-networks-revision2-20261214` (`508345e`).
-On that tag, `python examples/p3_final_rerun.py --help` describes the fixed experiment grid;
-`python tests/smoke_p3_final.py --device cpu` checks the archived implementation. Prepare the four
-benchmark datasets before running `--preflight --arms counteracting --data-root <data-root>
---output-root <output-root>`; `--run <task-key>` runs an individual planned fit and `--summarize`
-combines completed fits. No paper results are required for ordinary model training.
+## Method
 
----
+The notation and theoretical formulation below follow Sections 2–4 of the revised manuscript. Let $\mathbf W$ denote the continuous network weights, $\mathbf M$ their variational means, and $\boldsymbol\xi$ the binary connection-selection variables. For an individual weight $w_{j',j}$, define
 
-## Earlier sweep output schema
+$$
+\xi_{j',j}=1\ \text{(retained)},\qquad \xi_{j',j}=0\ \text{(dropped)},\qquad
+\pi_{j',j}=q(\xi_{j',j}=1).
+$$
 
-Each row of `bulk_results_<TAG>.csv` contains (per model):
+The corresponding drop probability is $1-\pi_{j',j}$. Code variables named `custom_mask_prob` and `avg_dropout_mask` store **drop** probabilities.
 
-- **Splits:** `dataset`, `train_samples`, `val_samples`, `test_samples`, `val_split`, `split_seed`
-- **Losses:** `train_error`, `val_error`, `test_error` (final-epoch CE)
-- **Accuracy:** `train_acc`, `val_acc`, `test_acc`, `final_test_accuracy` (+ `*_err` = 100 − acc)
-- **Sparsity:** `num_parameters`, `ising_expected_dropped`, `ising_dropped`, `total_potential`
-- **Budget:** `elapsed_sec`, `pilot_sec`, `ising_sec`, `fine_tuning_sec`, `exact_hessian_sec`, `peak_gpu_gib`, `resid_gpu_gib`, `resid_gpu_gib_after_gc`
+### 1. Gaussian weight prior and conditional variational posterior
 
----
+The weight prior is an independent, zero-centered Gaussian prior (Eq. 1), with a separate backward Ising prior over connection-selection variables:
+
+$$
+p(\mathbf W)=\prod_{j,j'}\mathcal N(w_{j',j};0,\sigma_{\mathrm{prior}}^2).
+$$
+
+The spike-and-slab construction is in the **conditional variational posterior** (Eq. 12), not a two-variance Gaussian mixture prior:
+
+$$
+q_{\mathbf M}(w_{j',j}\mid\xi_{j',j})
+=\xi_{j',j}\mathcal N(w_{j',j};m_{j',j},\sigma_q^2)
++(1-\xi_{j',j})\mathcal N(w_{j',j};0,\sigma_q^2).
+$$
+
+The retained and dropped components share the same posterior variance; they differ in their means. In particular, a dropped connection is assigned to a zero-centered Gaussian during stochastic Ising training, rather than physically removed.
+
+The prior and posterior scales are distinct. The manuscript uses $\log\sigma_q=-4$ for the principal experiments and a fixed prior scale (Eq. 9):
+
+$$
+\sigma_{\mathrm{prior}}^2=\frac{1}{N_0\lambda_0},\qquad N_0=300,\quad \lambda_0=10^{-6}.
+$$
+
+Thus $\sigma_{\mathrm{prior}}\approx57.735$. The posterior sampling scale controls stochastic dispersion, while the prior scale controls Gaussian KL shrinkage of the variational means.
+
+### 2. Backward Ising prior and structural sign
+
+Use the centered drop state (Eqs. 2–3)
+
+$$
+d^{(l)}_{j',j}=1-\xi^{(l)}_{j',j},\qquad
+z^{(l)}_{j',j}=2d^{(l)}_{j',j}-1=1-2\xi^{(l)}_{j',j}.
+$$
+
+Here $z=+1$ denotes dropping and $z=-1$ denotes retention. For a connection feeding node $j'$, the interaction with a downstream connection into node $j''$ is weighted by its squared weight (Eq. 4):
+
+$$
+\omega^{(l+1)}_{j'',j'}=
+\frac{(w^{(l+1)}_{j'',j'})^2}{\sum_u(w^{(l+1)}_{j'',u})^2}.
+$$
+
+The denominator sums over the inputs of the downstream node $j''$ (**incoming normalization**). The backward conditional prior (Eqs. 5–6) is
+
+$$
+p(z^{(l)}_{j',j}\mid\mathbf z^{(l+1)},\mathbf W^{(l+1)})
+=\frac{\exp\left\{z^{(l)}_{j',j}\left[h_\delta-\sum_{j''}\omega^{(l+1)}_{j'',j'}z^{(l+1)}_{j'',j'}\right]\right\}}
+{2\cosh\left(h_\delta-\sum_{j''}\omega^{(l+1)}_{j'',j'}z^{(l+1)}_{j'',j'}\right)},
+\qquad h_\delta=\tfrac12\log\frac{\delta}{1-\delta}.
+$$
+
+The structured prior factors backward from the final-layer Bernoulli prior (Eq. 8):
+
+$$
+p(\boldsymbol\xi\mid\mathbf W)=p(\boldsymbol\xi^{(L)})\prod_{l=1}^{L-1}
+p(\boldsymbol\xi^{(l)}\mid\boldsymbol\xi^{(l+1)},\mathbf W^{(l+1)}).
+$$
+
+Replacing downstream states by their posterior expectations gives the structural contribution to retention log-odds (Eq. 19):
+
+$$
+S^{(l)}_{j',j}=2\sum_{j''}\omega^{(l+1)}_{j'',j'}\left(1-2\pi^{(l+1)}_{j'',j'}\right).
+$$
+
+**The manuscript formulation is counteracting:** a downstream drop probability above one half contributes positively to upstream retention log-odds; a downstream retention probability above one half contributes negatively. This is the structural contribution alone, not a guarantee about the complete posterior update.
+
+| `ising_structural_arm` | Structural field |
+| --- | --- |
+| `counteracting` (manuscript) | $+S$ |
+| `reinforcing` | $-S$ |
+| `independent` | $0$ |
+
+The optional reinforcing and independent settings alter only the structural field. The ordinary user-facing training example selects the counteracting formulation and incoming normalization.
+
+### 3. Joint Q/K/V normalization
+
+Query, key and value are parallel projections of the same representation, not three successive layers. Their squared-weight contributions are pooled using one shared denominator (Eqs. 22–23):
+
+$$
+\widetilde\omega^{(r,l+1)}_{j'',j'}=
+\frac{(w^{(r,l+1)}_{j'',j'})^2}
+{\sum_{t\in\{Q,K,V\}}\sum_u(w^{(t,l+1)}_{j'',u})^2},
+\quad r\in\{Q,K,V\},
+$$
+
+$$
+S^{(l)}_{j',j}=2\sum_{r\in\{Q,K,V\}}\sum_{j''}
+\widetilde\omega^{(r,l+1)}_{j'',j'}\left(1-2\pi^{(r,l+1)}_{j'',j'}\right).
+$$
+
+The attention output projection is treated as an ordinary single-matrix layer. The interaction is defined over the full attention projections, not separately over individual heads. In code, an epsilon stabilizes the denominators and model-declared groups determine the backward traversal.
+
+### 4. Variational objective and likelihood-guided update
+
+The joint variational posterior factorizes as (Eq. 10)
+
+$$
+q_{\mathbf M,\boldsymbol\pi}(\mathbf W,\boldsymbol\xi)=
+q_{\boldsymbol\pi}(\boldsymbol\xi)q_{\mathbf M}(\mathbf W\mid\boldsymbol\xi).
+$$
+
+The negative evidence lower bound (ELBO; Eq. 11) is
+
+$$
+\begin{aligned}
+\mathcal J(\mathbf M,\boldsymbol\pi)={}&-\mathbb E_q\left[\log p(\mathbf y\mid\mathbf X,\mathbf W,\boldsymbol\xi)\right]\\
+&+\mathbb E_{q(\boldsymbol\xi)}\left[\mathrm{KL}\left(q_{\mathbf M}(\mathbf W\mid\boldsymbol\xi)\,\Vert\,p(\mathbf W)\right)\right]\\
+&+\mathbb E_q\left[\log q_{\boldsymbol\pi}(\boldsymbol\xi)-\log p(\boldsymbol\xi\mid\mathbf W)\right].
+\end{aligned}
+$$
+
+The practical alternating algorithm holds the structural prior fixed during continuous weight updates and uses a local backward conditional field during mask updates. For one connection, the retained-minus-dropped Gaussian KL difference is (Eq. 16)
+
+$$
+\Delta K_{j',j}=K^+_{j',j}-K^-_{j',j}=\frac{m_{j',j}^2}{2\sigma_{\mathrm{prior}}^2}.
+$$
+
+For minibatch $\mathcal B$ of size $B$ and training-set size $N$, the mean-dependent continuous weight objective is (Eq. 18)
+
+$$
+\widehat{\mathcal J}_{\mathbf M}=
+-\frac{1}{B}\sum_{n\in\mathcal B}\log p(y_n\mid\mathbf X_n,\widehat{\mathbf W},\widehat{\boldsymbol\xi})
++\frac{1}{N}\sum_{j,j'}\pi_{j',j}\frac{m_{j',j}^2}{2\sigma_{\mathrm{prior}}^2}.
+$$
+
+The Ising implementation includes this Gaussian KL term explicitly, rather than using Adam weight decay as a substitute for it.
+
+Let $\Delta L=L^+-L^-$ denote the retained-minus-dropped expected log-likelihood contrast on the full-data scale. Expressing Eqs. 20–21 on the per-observation scale used for the direct final-layer calculation gives the local retention update
+
+$$
+\operatorname{logit}(\pi_{j',j}^{(l)})=
+\log\frac{1-\delta}{\delta}+S_{j',j}^{(l)}+
+\frac{\Delta L_{j',j}}{N}-\frac{m_{j',j}^2}{2N\sigma_{\mathrm{prior}}^2}.
+$$
+
+The full-data average likelihood contrast is estimated by its minibatch counterpart. At the final classification layer, $S=0$; the implementation estimates the contrast for each of the $C\times D$ connections using paired Monte Carlo draws of the other masks and shared Gaussian weight perturbations, including the fitted bias. Its returned probability is the **drop** probability, with the opposite logit sign. The feature-grouped final-layer option is retained as an alternative to the manuscript's full connection-level calculation.
+
+### 5. Saliency approximation and alternating optimization
+
+For preceding layers, direct retained-versus-dropped likelihood evaluation for each connection is expensive. The method uses an Optimal Brain Damage / Levenberg–Marquardt (LM)-motivated saliency approximation. The diagonal second-order deletion approximation at a local extremum is
+
+$$
+\Delta\mathcal L\approx\tfrac12 H_{aa}(\Delta w_a)^2,
+$$
+
+where $H_{aa}$ is the diagonal curvature of the loss with respect to weight $w_a$. The LM-style recursion for activation curvature omits the remainder term $R_j$ (Eqs. 32–33):
+
+$$
+c_j=[f'(a_j)]^2\sum_i w_{ij}^2c_i+R_j,
+\qquad
+\widetilde c_j=[f'(a_j)]^2\sum_i w_{ij}^2\widetilde c_i.
+$$
+
+The practical implementation uses gradient-derived saliency quantities rather than evaluating the exact Hessian. Specifically, its preceding-layer update combines the baseline retention log-odds, the signed structural contribution, and the propagated saliency score; it does not separately evaluate a paired likelihood contrast and subtract an explicit coordinate Gaussian KL difference at every preceding layer. The Gaussian KL remains explicit in the continuous weight objective. This distinction is important: the local theoretical sigmoid update is not a claim that every practical mask update is an exact coordinate minimizer of the full joint ELBO. See Property 5 for the separate sources of curvature-approximation error.
+
+Available saliency modes are `LM_saliency_scores` (principal method), `diag_saliency_scores` (explicit diagonal-Hessian computational reference), and `no_saliency_scores` (structural-only ablation). The LM implementation avoids explicit Hessian evaluation but has additional computational cost, particularly in the final-layer calculation; it is not free. The manuscript establishes well-posedness of the local backward sweep under fixed quantities, not global convergence of the entire fitting algorithm.
+
+Training proceeds through a warm-start with all regularized connections retained, followed by alternating mask and stochastic continuous-weight updates. An additional fine-tuning phase is configurable; it was not used in the principal manuscript experiments. The principal Ising protocol uses one warm-start epoch and 70 Ising epochs.
+
+### 6. Checkpoints, predictive uncertainty and sparsity
+
+For the manuscript reproduction protocol, training runs for its predetermined budget. The eligible checkpoint minimizing unpenalized validation cross-entropy is selected (Ising warm-start checkpoints are excluded), and the final-epoch state is also retained. At each checkpoint the prediction mask is the mean of up to 100 recent minibatch drop-probability matrices. Test observations are not used for fitting or checkpoint selection.
+
+In the theoretical posterior predictive distribution (Eq. 24), average class probabilities over draws from $q(\boldsymbol\xi)q(\mathbf W\mid\boldsymbol\xi)$:
+
+$$
+\widehat p(\mathbf y^*\mid\mathbf X^*)=\frac{1}{T}\sum_{t=1}^{T}
+f_{\mathbf W^{(t)},\boldsymbol\xi^{(t)}}(\mathbf X^*).
+$$
+
+The archived evaluation routine `predict_mc_posterior_weight_sampling_quantiles` implements Monte Carlo prediction with sampled Bernoulli masks multiplying Gaussian weight samples (zeroing sampled dropped weights at inference); deterministic prediction uses the retention-weighted variational means. This is distinct from the zero-centered Gaussian component used in stochastic Ising training. The manuscript reports modal class predictions and mean class probabilities for calibration in the principal experiments; warm-start accuracy is deterministic.
+
+For $P$ regularized weights with saved averaged retention probabilities $\bar\pi_j$, posterior expected sparsity is
+
+$$
+\mathbb E[N_{\mathrm{dropped}}]=\sum_{j=1}^{P}(1-\bar\pi_j),\qquad
+\text{Expected dropped percentage}=\frac{100}{P}\sum_{j=1}^{P}(1-\bar\pi_j).
+$$
+
+Use `utils.ising_structure.expected_mask_sparsity(model)` after restoring a checkpoint for this quantity. It is not the number of weights exceeding a drop threshold. The dense weight matrices remain in place; physical pruning and corresponding inference speedups are not established by posterior sparsity alone.
+
+## Architecture and custom models
+
+The built-in ViT supports configurable depth. It consists of a patch projection, pre-normalized self-attention and feed-forward encoder blocks with residual connections, mean pooling over patches, and a two-layer classification head. The manuscript used two encoder blocks, but the current implementation is not restricted to that depth.
+
+The trainer accepts a compatible custom model through `VisionTransformerTrainer(args, model=my_model)`. The model supplies `ising_groups()`, returning the actual `BBBLinear` objects in forward structural order: singleton groups for serial projections, and tuples for parallel projections of equal shape. For example, a model with a projection, parallel Q/K/V maps, an output projection and a classifier can declare:
+
+```python
+def ising_groups(self):
+    return (
+        (self.input_projection,),
+        (self.value, self.key, self.query),
+        (self.attention_output,),
+        (self.classifier,),
+    )
+```
+
+These are illustrative attribute names for the custom model, not required names. All registered Bayesian linear layers must occur exactly once, adjacent group widths must be compatible, and the last group must be a single classifier. The final member of a parallel group supplies the representative for the existing LM recursion; all members contribute to its pooled structural field. The trainer works with module objects rather than hard-coded layer paths or parameter registration order. The declaration represents a grouped-chain approximation, not automatic inference of an arbitrary computational graph or a general residual-path curvature algorithm. The current dual-checkpoint implementation supports one non-DataParallel model.
+
+## Reproduction and tests
+
+The exact manuscript source is preserved at tag [`neural-networks-revision2-20261214`](https://github.com/msalem7777/Likelihood-guided-regularization-for-transformers/tree/neural-networks-revision2-20261214) (commit `508345e`). Use that tag for manuscript reproduction; use the default branch for the configurable trainer.
+
+The frozen `examples/p3_final_rerun.py` driver provides `--preflight`, `--run` and `--summarize` for the fixed experiment grid. Its `--help` lists the arguments. Select `--arms counteracting` when constructing the manuscript campaign. The paper's main two-block configurations and method-specific training budgets are distinct from the quick-start example. No experimental results, checkpoints or downloaded datasets are needed to use the code.
+
+Quick synthetic software checks on the current branch:
+
+```bash
+python tests/smoke_ising_modules.py
+python tests/smoke_p3_final.py --device cpu
+```
+
+## Repository layout
+
+| File or directory | Purpose |
+| --- | --- |
+| `examples/train_vit.py` | Standalone configurable ViT training example. |
+| `main/VisionTransformer_Trainer.py` | Likelihood contrast, saliency, mask updates, weight optimization and prediction. |
+| `transformer_layers/bbb_linear.py` | Conditional Gaussian stochastic linear layer. |
+| `transformer_layers/bbb_ViT.py` | ViT and architecture-owned connectivity declaration. |
+| `utils/ising_traversal.py` | Validated, module-based traversal and pooled structural field. |
+| `utils/ising_structure.py` | Structural sign and expected sparsity. |
+| `utils/dual_checkpoint.py` | Validation-selected and final-epoch inference states. |
+| `data_loader/` | Seeded train/validation/test partitioning. |
+| `examples/p3_final_rerun.py` | Fixed manuscript experiment driver. |
+| `tests/` | Synthetic smoke tests and numerical checks. |
 
 ## Citing
 
@@ -269,12 +288,4 @@ Each row of `bulk_results_<TAG>.csv` contains (per model):
 
 ## Acknowledgements
 
-The approach is architecture-agnostic and has also been validated on the Crossformer
-(Zhang & Yan, ICLR 2023). We thank the authors of Crossformer, Informer, Autoformer, Pyraformer, and
-FEDformer for their open-source code utilities.
-
-## Reviewer-revision studies
-
-Revision-only controlled studies are defined in `examples/reviewer_experiments.py`; the rationale and
-minimal run matrices are documented in `REVIEWER_REVISION_RUN_PLAN.md`. This keeps reviewer analyses
-separate from the canonical paper-reproduction runner.
+We thank the authors of Crossformer, Informer, Autoformer, Pyraformer and FEDformer for their open-source code utilities.
