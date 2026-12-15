@@ -26,6 +26,7 @@ from transformer_layers.sparse_vd_linear import SparseVDLinear
 from data_loader.dataloader_master import To3Channels, get_vit_dataloaders
 from utils.early_stopping import EarlyStopping
 from utils.dual_checkpoint import DualCheckpoint
+from utils.ising_traversal import backward_ising_groups, pooled_structural_connections, validate_depth
 from utils.ising_structure import (
     expected_mask_sparsity, scale_structural_field, structural_multiplier,
 )
@@ -746,10 +747,17 @@ def exact_hessian_diag(loss, param, block_size=1024):
 
 class VisionTransformerTrainer:
 
-    def __init__(self, args):
+    def __init__(self, args, model=None):
         self.args = args
         self.device = self._acquire_device()
-        self.models = self._build_model()
+        if model is None:
+            self.models = self._build_model()
+        else:
+            if not isinstance(model, nn.Module):
+                raise TypeError("model must be a torch.nn.Module")
+            if args.num_models != 1 or args.use_multi_gpu:
+                raise ValueError("A supplied model requires one non-DataParallel model")
+            self.models = [model]
         self.models = [model.to(self.device) for model in self.models]      # Move each model to the appropriate device
         self.current_epoch = 'pilot'                                        # Initialize epoch tracker
         self._init_run_stats()          # Experiment results tracking
@@ -817,6 +825,7 @@ class VisionTransformerTrainer:
    
     def _build_model(self):
         # Build multiple ViT models if specified in args
+        depth = validate_depth(self.args.depth)
         models = []
         initial_dropout = 0.0 if self.args.ising_epochs > 0 else self.args.dropout
         is_sparse_vd = getattr(self.args, 'method', None) == 'sparse_vd'
@@ -843,7 +852,7 @@ class VisionTransformerTrainer:
                 num_classes=self.args.num_classes,  # Number of output classes
                 embed_dim=self.args.embed_dim,
                 num_heads=self.args.num_heads,
-                depth=self.args.depth,
+                depth=depth,
                 dropout=initial_dropout,
                 p_bayes=getattr(self.args, 'p_bayes', 0.0),
                 dropconnect_delta=getattr(self.args, 'dropconnect_delta', 0.5),
@@ -1446,9 +1455,7 @@ class VisionTransformerTrainer:
                 continue
             avg_mask = torch.stack(masks).mean(0)
             for model in self.models:
-                mod = model
-                for part in layer_name.split('.'):
-                    mod = mod[int(part)] if part.isdigit() else getattr(mod, part)
+                mod = model.get_submodule(layer_name)
                 if hasattr(mod, "avg_dropout_mask"):
                     mod.avg_dropout_mask.copy_(avg_mask.to(mod.mean_weight.device))
                 else:
@@ -1494,19 +1501,26 @@ class VisionTransformerTrainer:
         exact_hessian_seconds = 0.0
     
         if self.args.ising_epochs > 0:
-            def create_forward_hook(model, layer_name):
-                def forward_hook(module, input, output):
-                    # Store both the input and the layer name for better tracking
-                    self.layer_inputs[(model, layer_name)] = input[0]
-                        
+            # Validate the model-declared connectivity before fitting.
+            backward_groups = backward_ising_groups(self.models[0])
+            # Names are used only for the serialized history/checkpoint format.
+            layer_names = {layer: name for name, layer in self.models[0].named_modules()
+                           if isinstance(layer, BBBLinear)}
+            if self.args.train_epochs < 1 and self.args.ising_type in (
+                "LM_saliency_scores", "diag_saliency_scores"
+            ):
+                raise ValueError("Saliency-based Ising fitting requires at least one pilot epoch")
+
+            def capture_input(model):
+                def forward_hook(module, inputs, output):
+                    self.layer_inputs[(model, module)] = inputs[0]
                 return forward_hook
-            
-            # Register hooks separately for each model instance
+
             for model in self.models:
-                for name, layer in model.named_modules():
+                for layer in model.modules():
                     if isinstance(layer, BBBLinear):
-                        layer.register_forward_hook(create_forward_hook(model, name))
-            
+                        layer.register_forward_hook(capture_input(model))
+
         epsilon = 1e-9  # Small constant for numerical stability
         
 
@@ -1656,13 +1670,11 @@ class VisionTransformerTrainer:
                 # Handle Ising phase-specific computations
                 if phase == 'ising':
 
-                    mask_list = []  # List to store masks for each layer in this model for the current batch
-                    model = self.models[0] # Forward pass with the weight dropped
+                    masks_by_layer = {}
+                    model = self.models[0]
                     pred = model(batch_x)
-                    final_layer = model.classification_head[-1]  # Assuming all models have the same final layer'  
-                    final_layer_name = "classification_head.3"  # Ensure this matches the stored key
-
-                    act = self.layer_inputs[(model, final_layer_name)]   # shape [B*T, D]
+                    final_layer = backward_groups[0][0]
+                    act = self.layer_inputs[(model, final_layer)]
 
                     D = final_layer.mean_weight.shape[1]
 
@@ -1699,10 +1711,10 @@ class VisionTransformerTrainer:
                         # the activation captured by the current Ising forward.
                         grad = final_layer.mean_weight.grad
                         input_activations = self.layer_inputs[
-                            (self.models[0], final_layer_name)
+                            (self.models[0], final_layer)
                         ].mean(dim=0)
-                        deda[final_layer_name] = 2*(grad / (input_activations + epsilon))**2  
-                        saliency_scores[final_layer_name] = deda[final_layer_name].clone().detach()
+                        deda[final_layer] = 2*(grad / (input_activations + epsilon))**2  
+                        saliency_scores[final_layer] = deda[final_layer].clone().detach()
                     
                     mask = fast_compute_weight_dropout(
                             final_layer=final_layer,
@@ -1732,154 +1744,77 @@ class VisionTransformerTrainer:
                             ),
                         )
 
-                    mask_list.append(mask)                  # keep mask for later
+                    masks_by_layer[final_layer] = mask
                     final_layer.apply_custom_dropout_prob(mask)
-                    
-                    layer = None  # Initialize variable to store the first layer
-                    captured_layers = []  # List to store all layers that were already captured
-                    layer_counter = 0
 
-                    attention_triplet = {'query':0, 'key':0, 'value':0}
-                    # First loop to find layers with 'mean_weight'
-                    for name, param in reversed(list(model.named_parameters())):                       
-                        # Now use this list in your condition
-                        if 'mean_weight' in name:
-                            if layer is None:  # Check if the first layer has not been found yet
-                                layer_path = name.replace('.mean_weight', '')  # Capture the first layer
-                                layer_names = layer_path.split('.')  # Split the path into parts
-                                layer_name = layer_path
-                                layer = self.models[0]
-                                
-                                for ln in layer_names: # Navigate through the attributes
-                                    if isinstance(layer, (nn.ModuleList, nn.Sequential)): # Check for nn.ModuleList or nn.Sequential to handle indexed layers
-                                        if int(ln) < len(layer):
-                                            layer = layer[int(ln)]  # Correctly handle indexing for layers like decode_layers[1]
-                                    else: # Safeguard for getattr and debug info                             
-                                        if hasattr(layer, ln):
-                                            layer = getattr(layer, ln)
-                                    
-                                captured_layers.append(layer_path)  
-                                
-                            else:
-                                next_layer_path = name.replace('.mean_weight', '')  # Capture the consecutive layer    
-                                next_layer_names = next_layer_path.split('.')  # Split the path into parts
-                                next_layer_name = next_layer_path
-                                next_layer = self.models[0]
+                    # Model-owned groups declare the structure; neither names
+                    # nor parameter registration order determine propagation.
+                    for downstream, upstream in zip(backward_groups, backward_groups[1:]):
+                        # The last member of a parallel group is the existing LM
+                        # representative (Q in the built-in attention block).
+                        layer = downstream[-1]
+                        L_minus_1_connec = pooled_structural_connections(
+                            downstream, masks_by_layer, normalization_dim, epsilon
+                        )
+                        for next_layer in upstream:
+                            num_rows = next_layer.mean_weight.t().shape[0]
 
-                                for ln in next_layer_names:
-                                    if isinstance(next_layer, (nn.ModuleList, nn.Sequential)):
-                                        if int(ln) < len(next_layer):
-                                            next_layer = next_layer[int(ln)]  # Correctly handle indexing for layers like decode_layers[1]
-                                    else:
-                                        # Safeguard for getattr and debug info
-                                        if hasattr(next_layer, ln):
-                                            next_layer = getattr(next_layer, ln)            
-                                
-                                if ('key' in name):
-                                    mask = mask_list[layer_counter-1]
-                                elif('query' in name):
-                                    mask = mask_list[layer_counter-2]
+                            if self.args.ising_type == "diag_saliency_scores":
+                                saliency_score = saliency_scores[next_layer]
+                            elif self.args.ising_type == "LM_saliency_scores":
+                                curr_param = next_layer.mean_weight
+                                prev_param = layer.mean_weight
+                                input_activations = self.layer_inputs[
+                                    (self.models[0], next_layer)
+                                ]
+
+                                # Preserve the published activation averaging.
+                                if input_activations.dim() == 3:
+                                    input_activations = input_activations.mean(dim=(0, 1))
+                                elif input_activations.dim() == 2:
+                                    input_activations = input_activations.mean(dim=0)
                                 else:
-                                    mask = mask_list[layer_counter]
-                                
-                                if 'query' in layer_names:
-                                    
-                                    mask_V = mask_list[layer_counter-2]
-                                    mask_K = mask_list[layer_counter-1]
-                                    mask_Q = mask_list[layer_counter]
-                                    
-                                    L_minus_1_connec =  ((2 * mask_V.t() - 1) * (attention_triplet['value']**2).t() + (2 * mask_K.t() - 1) * (attention_triplet['key']**2).t() + (2 * mask_Q.t() - 1) * (attention_triplet['query']**2).t())/(torch.sum((attention_triplet['value']**2).t(), dim=normalization_dim, keepdim=True) + torch.sum((attention_triplet['key']**2).t(), dim=normalization_dim, keepdim=True)+torch.sum((attention_triplet['query']**2).t(), dim=normalization_dim, keepdim=True) + epsilon)
-                                    
-                                else:
-                                    L_minus_1_connec =  (2 * mask.t() - 1) * (layer.mean_weight**2).t() / (torch.sum((layer.mean_weight**2).t(), dim=normalization_dim, keepdim=True) + epsilon)
-
-                                num_rows = next_layer.mean_weight.t().shape[0] # Get the number of rows in the next layer's mean_weight
-
-                                if self.args.ising_type == "diag_saliency_scores":
-                                    saliency_score = saliency_scores[name]
-                                elif self.args.ising_type == "LM_saliency_scores":
-                                    curr_param = next_layer.mean_weight
-                                    prev_param = layer.mean_weight
-                                    input_activations = self.layer_inputs[
-                                        (self.models[0], next_layer_name)
-                                    ]
-
-                                    # Collapse batch and sequence/patch dimensions
-                                    # exactly as in the paper implementation.
-                                    if input_activations.dim() == 3:
-                                        input_activations = input_activations.mean(
-                                            dim=(0, 1)
-                                        )
-                                    elif input_activations.dim() == 2:
-                                        input_activations = input_activations.mean(dim=0)
-                                    else:
-                                        raise ValueError(
-                                            "Unexpected input_activations shape: "
-                                            f"{input_activations.shape}"
-                                        )
-
-                                    input_activations = input_activations.to(
-                                        curr_param.device
+                                    raise ValueError(
+                                        "Unexpected input_activations shape: "
+                                        f"{input_activations.shape}"
                                     )
-                                    deda[next_layer_name] = (
-                                        curr_param.grad
-                                        / (input_activations + 1e-8)
-                                    )**2
-                                    # Propagate deda by weighting with the square of next layer's weights
-                                    deda[next_layer_name] = torch.matmul(deda[next_layer_name].T, torch.matmul(prev_param.T ** 2, deda[layer_name])).T 
-                                    saliency_score = 0.5 * deda[next_layer_name].clone().detach() * (curr_param ** 2)
+                                input_activations = input_activations.to(curr_param.device)
+                                deda[next_layer] = (
+                                    curr_param.grad / (input_activations + 1e-8)
+                                )**2
+                                deda[next_layer] = torch.matmul(
+                                    deda[next_layer].T,
+                                    torch.matmul(prev_param.T ** 2, deda[layer]),
+                                ).T
+                                saliency_score = 0.5 * deda[next_layer].clone().detach() * (curr_param ** 2)
+                            elif self.args.ising_type == "no_saliency_scores":
+                                L1_mat = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1)
+                                saliency_score = torch.zeros_like(L1_mat.t())
+                            else:
+                                raise ValueError(f"Unknown Ising saliency mode: {self.args.ising_type!r}")
 
-                                elif self.args.ising_type == "no_saliency_scores":
-                                    L1_mat = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1)
-                                    saliency_score = torch.zeros_like(L1_mat.t())
-                                    
-                                # Both ordinary and Q/K/V branches feed this same field.
-                                structural_field = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1)
-                                structural_field = scale_structural_field(structural_field, structural_arm)
-                                a_i_tensor = structural_field + 0.5*saliency_score.t()
-                                # L_minus_1_dropout_probs = 1 - 1 / (1 + torch.exp(-2 * a_i_tensor + np.log(self.args.dropconnect_delta/(1-self.args.dropconnect_delta)) + epsilon))
-                                
-                                # Compute stable dropout probs (still sigmoid-like function)
-                                dc_delta = getattr(self.args, 'dropconnect_delta', 0.5)
-                                delta_term = np.log(dc_delta / (1 - dc_delta))
-                                L_minus_1_dropout_probs = 1 - 1 / (1 + torch.exp(-2 * a_i_tensor + delta_term + epsilon))
+                            # Preserve the sign, scaling, sigmoid and numerical
+                            # safeguards used by the original trainer.
+                            structural_field = torch.sum(L_minus_1_connec, dim=1).unsqueeze(0).repeat(num_rows, 1)
+                            structural_field = scale_structural_field(structural_field, structural_arm)
+                            a_i_tensor = structural_field + 0.5*saliency_score.t()
+                            dc_delta = getattr(self.args, 'dropconnect_delta', 0.5)
+                            delta_term = np.log(dc_delta / (1 - dc_delta))
+                            L_minus_1_dropout_probs = 1 - 1 / (1 + torch.exp(-2 * a_i_tensor + delta_term + epsilon))
+                            L_minus_1_dropout_probs = torch.nan_to_num(L_minus_1_dropout_probs, nan=0.5, posinf=0.99, neginf=0.01)
+                            L_minus_1_dropout_probs = torch.clamp(L_minus_1_dropout_probs, min=epsilon, max=1 - epsilon)
+                            L_minus_1_dropout_probs = L_minus_1_dropout_probs.detach()
+                            masks_by_layer[next_layer] = L_minus_1_dropout_probs.t()
+                            next_layer.apply_custom_dropout_prob(L_minus_1_dropout_probs.t())
 
-                                # Final cleanup: prevent NaNs and keep probs in safe [ε, 1-ε] range
-                                L_minus_1_dropout_probs = torch.nan_to_num(L_minus_1_dropout_probs, nan=0.5, posinf=0.99, neginf=0.01)
-                                L_minus_1_dropout_probs = torch.clamp(L_minus_1_dropout_probs, min=epsilon, max=1 - epsilon)
-                                
-                                L_minus_1_dropout_probs = L_minus_1_dropout_probs.detach()
-                                mask_list.append(L_minus_1_dropout_probs.t())  # Save masks for the current layer in the current batch
-                                next_layer.apply_custom_dropout_prob(L_minus_1_dropout_probs.t())
+                    # Convert object identities to dynamically discovered names only
+                    # at the existing checkpoint serialization boundary.
+                    for layer, lmask in masks_by_layer.items():
+                        hist = self._mask_history[layer_names[layer]]
+                        hist.append(lmask.detach().cpu())
+                        if len(hist) > 100:
+                            hist.pop(0)
 
-                                if('value' in name):
-                                    captured_layers.append(next_layer_path)
-                                    attention_triplet['value'] = next_layer.mean_weight
-                                elif('key' in name):
-                                    captured_layers.append(next_layer_path)
-                                    attention_triplet['key'] = next_layer.mean_weight
-                                elif('query' in name):
-                                    attention_triplet['query'] = next_layer.mean_weight
-                                    layer_path = next_layer_path  # Update 'layer_name' to the latest found layer
-                                    captured_layers.append(layer_path)  
-                                    layer = next_layer 
-                                    layer_name = next_layer_name
-                                    layer_names = layer_path.split('.')  # Split the path into parts
-                                else:
-                                    layer_path = next_layer_path  # Update 'layer_name' to the latest found layer
-                                    captured_layers.append(layer_path)  
-                                    layer = next_layer
-                                    layer_name = next_layer_name
-                                    layer_names = layer_path.split('.')  # Split the path into parts
-                                
-                                layer_counter += 1
-
-                    for lname, lmask in zip(captured_layers, mask_list):
-                        hist = self._mask_history[lname]
-                        hist.append(lmask.detach().cpu())      # store on CPU
-                        if len(hist) > 100:                    # clamp length
-                            hist.pop(0)            
-                
                 # Preserve the paper timing: average and apply the accumulated
                 # Ising masks only when the final overall training epoch begins.
                 if (
@@ -1914,8 +1849,9 @@ class VisionTransformerTrainer:
                         
                         if self.args.ising_type == "diag_saliency_scores":
                             saliency_scores = {}  # Dictionary to store saliency scores for each parameter
-                            for name, param in model.named_parameters():
-                                if 'mean_weight' in name:
+                            for layer in model.modules():
+                                if isinstance(layer, BBBLinear):
+                                    param = layer.mean_weight
                                     _hessian_t0 = time.perf_counter()
                                     diag_hessian = exact_hessian_diag(
                                         loss, param,
@@ -1923,7 +1859,7 @@ class VisionTransformerTrainer:
                                     )
                                     exact_hessian_seconds += time.perf_counter() - _hessian_t0
                                     # Store saliency scores
-                                    saliency_scores[name] = (0.5 * diag_hessian * (param ** 2)).detach()
+                                    saliency_scores[layer] = (0.5 * diag_hessian * (param ** 2)).detach()
 
                     # Preserve the paper update ordering. The cross-model
                     # similarity term writes gradients to every model, so all

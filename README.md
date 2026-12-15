@@ -213,46 +213,39 @@ manual download step is needed.
 
 ---
 
-## Reproducing the runs
+## Quick start
 
-All experiment settings live in a single **CONFIG block** at the top of
-`examples/bulk_experiments_canonical.py` — edit there and nothing else, then run the file. There is
-no command-line interface by design: the CONFIG block *is* the experiment record.
+Install dependencies, then train one model with a configurable number of encoder blocks:
 
 ```bash
-python examples/bulk_experiments_canonical.py
+pip install -r requirements.txt
+python examples/train_vit.py --dataset mnist --depth 4 --train-samples 300 --pilot-epochs 1 --ising-epochs 2 --output ~/lgr_example
 ```
 
-Each `(dataset, ising_type, val_split, seed)` cell appends one row to
-`bulk_results_<TAG>.csv`. Checkpoints are seed-scoped under `./checkpoints_<TAG>/…`, so seeds never
-overwrite or cross-load each other. The runner also records wall-clock time and peak/residual GPU
-memory, and aborts the sweep if residual memory leaks past a threshold.
+The example downloads data if needed, uses a GPU when available, saves both inference checkpoints,
+and evaluates the minimum-validation-loss checkpoint. Use `--help` for architecture and training options.
+Outputs remain local. For a quick synthetic check, run `python tests/smoke_ising_modules.py`.
 
-Key CONFIG knobs:
+### Custom models
 
-| Knob | Meaning |
-|---|---|
-| `DATASETS` | any of `mnist`, `fashionmnist`, `cifar10`, `cifar100` |
-| `ISING_TYPES` | `LM_saliency_scores` \| `diag_saliency_scores` \| `no_saliency_scores` |
-| `VAL_SPLITS` | validation fraction of the full dataset (controls train-set size) |
-| `RUNS_PER_CFG` | number of seeds (0 … N−1) |
-| `TRAIN_EPOCHS` / `ISING_EPOCHS` / `ADDTL_FT` | length of the pilot / ising / fine-tune phases |
-| `DROPCONN` | external field $\delta$ (`dropconnect_delta`) |
-| `posterior_log_std` | fixed Gaussian posterior log-standard-deviation; default `-4.0` |
-| `DROPOUT` / `P_BAYES` | baseline dropout / Bayesian-layer drop probability (for baselines) |
-| `SPLIT_SEED_FOLLOWS_RUN` | `True`: data partition varies per seed; `False`: fixed 42 |
+The trainer accepts `VisionTransformerTrainer(args, model=my_model)`. An Ising-enabled model implements
+`ising_groups()` to return its Bayesian linear modules in forward order. Parallel projections are grouped
+in a tuple; the final member is the LM representative and all members contribute to the structural field.
+The built-in ViT supports arbitrary encoder depth. The trainer validates the declared grouped-chain
+structure rather than inferring it from names. General arbitrary branching graphs are not inferred.
 
-Per-dataset model geometry (patch size, embed dim, heads, depth) is set in `MODEL_CFG`.
+### Paper reproduction
 
-### Baselines
-
-The paper compares the Ising regularizer against Bayesian ViTs with fixed **dropout** and fixed
-**DropConnect**. Reproduce those by setting `ISING_EPOCHS = 0` and using `DROPOUT` (node dropout) or
-`P_BAYES` (weight dropout in `BBBLinear`) respectively.
+The exact manuscript implementation is tagged `neural-networks-revision2-20261214` (`508345e`).
+On that tag, `python examples/p3_final_rerun.py --help` describes the fixed experiment grid;
+`python tests/smoke_p3_final.py --device cpu` checks the archived implementation. Prepare the four
+benchmark datasets before running `--preflight --arms counteracting --data-root <data-root>
+--output-root <output-root>`; `--run <task-key>` runs an individual planned fit and `--summarize`
+combines completed fits. No paper results are required for ordinary model training.
 
 ---
 
-## Output schema
+## Earlier sweep output schema
 
 Each row of `bulk_results_<TAG>.csv` contains (per model):
 

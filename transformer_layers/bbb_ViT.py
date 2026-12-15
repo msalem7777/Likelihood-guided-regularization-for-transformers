@@ -39,6 +39,10 @@ class MultiHeadAttention(nn.Module):
         # Dropout layer
         self.dropout = nn.Dropout(dropout)
 
+    def ising_groups(self):
+        # Forward-order groups; V/K/Q are parallel, Q is the LM representative.
+        return ((self.value, self.key, self.query), (self.out_projection,))
+
     def forward(self, values, keys, query, mask=None):
         N = query.shape[0]  # Batch size
         value_len, key_len, query_len = values.shape[1], keys.shape[1], query.shape[1]
@@ -99,6 +103,12 @@ class TransformerEncoderLayerWithBBB(nn.Module):
             nn.Dropout(dropout),
             _make_linear(linear_layer_cls, int(embed_dim * mlp_ratio), embed_dim, linear_layer_kwargs),
             nn.Dropout(dropout),
+        )
+
+    def ising_groups(self):
+        # Compose attention and the MLP without referring to numeric indices.
+        return self.self_attn.ising_groups() + tuple(
+            (layer,) for layer in self.mlp if isinstance(layer, BBBLinear)
         )
 
     def forward(self, x):
@@ -179,6 +189,15 @@ class VisionTransformerWithBBB(nn.Module):
             nn.Dropout(dropout),
             _make_linear(linear_layer_cls, embed_dim // 2, num_classes, linear_layer_kwargs),
         )
+
+    def ising_groups(self):
+        # Declare the maskable groups in input-to-output order at any depth.
+        groups = [(self.patch_embedding,)]
+        for block in self.encoder:
+            groups.extend(block.ising_groups())
+        groups.extend((layer,) for layer in self.classification_head
+                      if isinstance(layer, BBBLinear))
+        return tuple(groups)
 
     def forward(self, x):
 
