@@ -25,9 +25,11 @@ from transformer_layers.bbb_linear import BBBLinear
 from transformer_layers.sparse_vd_linear import SparseVDLinear
 from data_loader.dataloader_master import To3Channels, get_vit_dataloaders
 from utils.early_stopping import EarlyStopping
+from utils.dual_checkpoint import DualCheckpoint
 from utils.ising_structure import (
     expected_mask_sparsity, scale_structural_field, structural_multiplier,
 )
+from utils.p3_outgoing import normalization_axis, validate_likelihood_mode, sample_final_layer_noise
 from utils.learning_rate import adjust_learning_rate
 from utils.metrics import metric, MAE, MSE, RMSE, MAPE, MSPE, LGLOSS, ACCRCY, multiclass_calibration_metrics
 from utils.sparse_vd import (
@@ -220,6 +222,7 @@ def fast_compute_weight_dropout(
     train_len=None,
     final_layer_mask_mode="full",
     candidate_chunk_size=64,
+    likelihood_mode="legacy",
 ):
 
     """
@@ -231,6 +234,7 @@ def fast_compute_weight_dropout(
         A = activations                               # (B, D)
         B, D = A.shape
         C = W.shape[0]
+        validate_likelihood_mode(likelihood_mode)
 
         # Preserve the paper implementation's unconditional validity checks.
         # These fail at the source of an invalid probability rather than
@@ -326,6 +330,16 @@ def fast_compute_weight_dropout(
                 Z.permute(0, 2, 1).unsqueeze(2)
             )  # (B, D, 1, C)
             logits_drop = logits_keep - tested_coordinate_contribution
+
+            if likelihood_mode == "paired_gaussian":
+                # The same Gaussian weight draw and fitted bias enter both states.
+                # Broadcast the noise logits across the D tested groups.
+                noise = sample_final_layer_noise(final_layer, M)
+                extra = torch.einsum("bd,mcd->bmc", A, noise).unsqueeze(1)
+                if final_layer.mean_bias is not None:
+                    extra = extra + final_layer.mean_bias.view(1, 1, 1, C)
+                logits_keep = logits_keep + extra
+                logits_drop = logits_drop + extra
 
             if debug_checks:
                 diagonal_indices = torch.arange(D, device=A.device)
@@ -433,11 +447,17 @@ def fast_compute_weight_dropout(
 
             # Compute all M complete sampled posterior logits once.
             masked_weights = W.unsqueeze(0) * full_masks  # (M, C, D)
+            if likelihood_mode == "paired_gaussian":
+                # Shared noise survives forcing the tested mask to either state.
+                # The candidate logit change remains A[b,d] * W[c,d].
+                masked_weights.add_(sample_final_layer_noise(final_layer, M))
             logits_base = torch.einsum(
                 "bd,mcd->bmc",
                 A,
                 masked_weights,
             )  # (B, M, C)
+            if likelihood_mode == "paired_gaussian" and final_layer.mean_bias is not None:
+                logits_base.add_(final_layer.mean_bias.view(1, 1, C))
 
             candidate_classes = torch.arange(
                 C,
@@ -1514,8 +1534,15 @@ class VisionTransformerTrainer:
         print(f"Final-layer mask mode: {final_layer_mask_mode}")
 
         # Preserve historical behavior unless the ablation explicitly selects another arm.
-        structural_arm = getattr(self.args, "ising_structural_arm", "legacy")
+        structural_arm = getattr(self.args, "ising_structural_arm", "counteracting")
         structural_multiplier(structural_arm)
+        # Defaults preserve the historical experiments. The new runner explicitly
+        # opts into outgoing normalization and paired Gaussian likelihoods.
+        structural_normalization = getattr(self.args, "ising_structural_normalization", "incoming")
+        normalization_dim = normalization_axis(structural_normalization)
+        final_layer_likelihood_mode = getattr(self.args, "final_layer_likelihood_mode", "legacy")
+        validate_likelihood_mode(final_layer_likelihood_mode)
+        print(f"Structural normalization: {structural_normalization}; final likelihood: {final_layer_likelihood_mode}")
         if hasattr(self.args, "ising_structural_arm"):
             print(f"Structural Ising arm: {structural_arm}")
 
@@ -1542,7 +1569,8 @@ class VisionTransformerTrainer:
             f"_N{train_size}"
         )  
         
-        early_stopping = EarlyStopping(patience=self.args.patience, verbose=True, num_models=self.args.num_models, disable=getattr(self.args, 'disable_early_stopping', False))
+        dual = DualCheckpoint(self)
+        self.dual_checkpoint = dual
 
         model_optim = self._select_optimizer()
         criterion =  self._select_criterion()
@@ -1696,6 +1724,7 @@ class VisionTransformerTrainer:
                             prior_variance=self._ising_prior_variance(),
                             train_len=self.train_len,
                             final_layer_mask_mode=final_layer_mask_mode,
+                            likelihood_mode=final_layer_likelihood_mode,
                             candidate_chunk_size=getattr(
                                 self.args,
                                 'final_layer_candidate_chunk_size',
@@ -1759,10 +1788,10 @@ class VisionTransformerTrainer:
                                     mask_K = mask_list[layer_counter-1]
                                     mask_Q = mask_list[layer_counter]
                                     
-                                    L_minus_1_connec =  ((2 * mask_V.t() - 1) * (attention_triplet['value']**2).t() + (2 * mask_K.t() - 1) * (attention_triplet['key']**2).t() + (2 * mask_Q.t() - 1) * (attention_triplet['query']**2).t())/(torch.sum((attention_triplet['value']**2).t(), dim=0, keepdim=True) + torch.sum((attention_triplet['key']**2).t(), dim=0, keepdim=True)+torch.sum((attention_triplet['query']**2).t(), dim=0, keepdim=True) + epsilon)
+                                    L_minus_1_connec =  ((2 * mask_V.t() - 1) * (attention_triplet['value']**2).t() + (2 * mask_K.t() - 1) * (attention_triplet['key']**2).t() + (2 * mask_Q.t() - 1) * (attention_triplet['query']**2).t())/(torch.sum((attention_triplet['value']**2).t(), dim=normalization_dim, keepdim=True) + torch.sum((attention_triplet['key']**2).t(), dim=normalization_dim, keepdim=True)+torch.sum((attention_triplet['query']**2).t(), dim=normalization_dim, keepdim=True) + epsilon)
                                     
                                 else:
-                                    L_minus_1_connec =  (2 * mask.t() - 1) * (layer.mean_weight**2).t() / (torch.sum((layer.mean_weight**2).t(), dim=0, keepdim=True) + epsilon)
+                                    L_minus_1_connec =  (2 * mask.t() - 1) * (layer.mean_weight**2).t() / (torch.sum((layer.mean_weight**2).t(), dim=normalization_dim, keepdim=True) + epsilon)
 
                                 num_rows = next_layer.mean_weight.t().shape[0] # Get the number of rows in the next layer's mean_weight
 
@@ -1918,119 +1947,27 @@ class VisionTransformerTrainer:
             phase_seconds[phase] += epoch_elapsed
             print("Epoch: {} cost time: {}".format(epoch+1, epoch_elapsed))
 
-            # Validation and early stopping          
+            # Evaluate exactly the same mask distribution used in each checkpoint.
+            # No test-set evaluation or epoch termination during fitting.
             train_loss_avg = [torch.stack(losses).mean().item() for losses in train_loss]
-            vali_loss_avg = [self.vali(vali_loader, criterion, model) for model in self.models]  # Pass each model
-            test_loss_avg = [self.vali(test_loader, criterion, model) for model in self.models]  # Pass each model
-
+            vali_loss_avg = [dual.observe(epoch + 1, phase, train_loss_avg[0], vali_loader, criterion)]
             self.t_loss_tracker.append(train_loss_avg)
             self.v_loss_tracker.append(vali_loss_avg)
-            self.s_loss_tracker.append(test_loss_avg)
-            
-            print(f"Epoch: {epoch + 1}, Train Loss: {train_loss_avg}, Vali Loss: {vali_loss_avg}, Test Loss: {test_loss_avg}")
-            early_stopping(vali_loss_avg, self.models, ckpt_base, phase)  # Early stopping on model[0] as reference
-            if early_stopping.early_stop:
-                print("Early stopping")
-                break
+            print(f"Epoch: {epoch + 1}, Train Loss: {train_loss_avg}, Vali Loss: {vali_loss_avg}")
 
             # Adjust learning rates for each optimizer
             if getattr(self.args, 'method', None) != 'sparse_vd':
                 for optimizer in model_optim:
                     adjust_learning_rate(optimizer, epoch + 1, self.args)
 
-        # Save all M models separately
-        for idx, model in enumerate(self.models):
-            best_model_path = f"{ckpt_base}_model_{idx}.pth"
-            model.load_state_dict(torch.load(best_model_path))
-            state_dict = model.module.state_dict() if isinstance(model, DataParallel) else model.state_dict()
-            torch.save(state_dict, best_model_path)  # Save each model's state dict     
-        
-        # ------------------------------------------------------------------
-        #                 FINALISE   R U N   S U M M A R Y
-        # ------------------------------------------------------------------
-        # Dataset & split sizes -------------------------------------------
-        self._run_stats["dataset"]       = self.args.dataset
-        self._run_stats["train_samples"] = len(train_data_normal)
-        self._run_stats["val_samples"]   = len(vali_data_normal)
-        self._run_stats["test_samples"]  = len(test_data_normal)
-
-        # Final-epoch errors (average CE losses already tracked) ----------
-        # Each entry is a list of length = num_models
-        self._run_stats["train_error"] = self.t_loss_tracker[-1]
-        self._run_stats["val_error"]   = self.v_loss_tracker[-1]
-        self._run_stats["test_error"]  = self.s_loss_tracker[-1]
-
-        # ----------  accuracy on last epoch  ----------
-        train_acc = [self._calc_accuracy(train_loader_normal, m) for m in self.models]
-        val_acc   = [self._calc_accuracy(vali_loader_normal,  m) for m in self.models]
-        test_acc  = [self._calc_accuracy(test_loader_normal,   m) for m in self.models]
-
-        self._run_stats["train_acc"] = train_acc
-        self._run_stats["val_acc"]   = val_acc
-        self._run_stats["test_acc"]  = test_acc
-
-        self._run_stats["train_err"] = [100 - a for a in train_acc]
-        self._run_stats["val_err"]   = [100 - a for a in val_acc]
-        self._run_stats["test_err"]  = [100 - a for a in test_acc]
-
-        # Parameter counts & Ising statistics -----------------------------
-        # Full parameter count (unaffected by masking; pruning is tracked
-        # separately below via ising_dropped / total_potential).
-        total_params = sum(p.numel() for p in self.models[0].parameters())
-        self._run_stats["num_parameters"] = total_params
-        self._run_stats["ising_expected_dropped"]  = getattr(self, "ising_expec_params", 0)
-        self._run_stats["ising_dropped"]  = getattr(self, "ising_params", 0)
-
-        sparse_vd_dropped = 0
-        sparse_vd_total = 0
-        for module in self.models[0].modules():
-            if isinstance(module, SparseVDLinear):
-                pruned, total = module.sparsity_stats()
-                sparse_vd_dropped += pruned
-                sparse_vd_total += total
-
-        self._run_stats["sparse_vd_dropped"] = sparse_vd_dropped
-        self._run_stats["sparse_vd_sparsity"] = (
-            sparse_vd_dropped / sparse_vd_total if sparse_vd_total else 0.0
-        )
-        self._run_stats["sparse_vd_final_kl_weight"] = getattr(
-            self, "_sparse_vd_kl_weight", 0.0
-        )
-        self._run_stats["total_potential"] = (
-            sparse_vd_total
-            if sparse_vd_total
-            else getattr(self, "total_maskable", 0)
-        )
-        self._run_stats["pilot_sec"] = phase_seconds["pilot"]
-        self._run_stats["ising_sec"] = phase_seconds["ising"]
-        self._run_stats["fine_tuning_sec"] = phase_seconds["fine-tuning"]
-        self._run_stats["exact_hessian_sec"] = exact_hessian_seconds
-        prior_reference_n = float(getattr(self.args, 'prior_reference_n', 300.0))
-        prior_reference_weight_decay = float(
-            getattr(
-                self.args,
-                'prior_reference_weight_decay',
-                getattr(self.args, 'kl_pen', 1e-6),
-            )
-        )
-        prior_variance = self._ising_prior_variance()
-        self._run_stats["prior_reference_n"] = prior_reference_n
-        self._run_stats["prior_reference_weight_decay"] = prior_reference_weight_decay
-        self._run_stats["prior_variance"] = prior_variance
-        self._run_stats["prior_std"] = float(np.sqrt(prior_variance))
-
-        self._run_stats["final_layer_mask_mode"] = final_layer_mask_mode
-
-        # Ablation-only diagnostics: preserve the historical output schema otherwise.
-        if hasattr(self.args, "ising_structural_arm") and self.args.ising_epochs > 0:
-            import json
-            expected, total, layers = expected_mask_sparsity(self.models[0])
-            if total != self._run_stats["total_potential"]:
-                raise RuntimeError("Averaged-mask count differs from total_potential")
-            self._run_stats["structural_multiplier"] = structural_multiplier(structural_arm)
-            self._run_stats["split_seed"] = int(self.args.split_seed)
-            self._run_stats["posterior_expected_dropped"] = expected
-            self._run_stats["posterior_expected_dropped_pct"] = 100.0 * expected / total
-            self._run_stats["posterior_layer_sparsity_json"] = json.dumps(layers, sort_keys=True)
-
+        # The two complete inference states are now fixed. No test predictions
+        # are computed in train(); the campaign driver evaluates each state.
+        if len(dual.history) != dual.total_epochs:
+            raise RuntimeError("Incomplete fixed-budget training")
+        self._run_stats.update(dataset=self.args.dataset,
+            train_samples=len(train_data_normal), val_samples=len(vali_data_normal),
+            test_samples=len(test_data_normal), final_layer_mask_mode=final_layer_mask_mode,
+            structural_normalization=structural_normalization, final_layer_likelihood_mode=final_layer_likelihood_mode,
+            structural_arm=structural_arm, pilot_sec=phase_seconds['pilot'],
+            ising_sec=phase_seconds['ising'], fine_tuning_sec=phase_seconds['fine-tuning'])
         return self.models

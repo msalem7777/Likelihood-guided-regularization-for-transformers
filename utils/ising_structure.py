@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import torch
 
-# The original sign is deliberately retained as the default/control.
-STRUCTURAL_MULTIPLIERS = {"legacy": 1, "corrected": -1, "independent": 0}
+# Canonical sign names describe the interaction, not correctness.
+STRUCTURAL_MULTIPLIERS = {"counteracting": 1, "reinforcing": -1, "independent": 0}
+# Read archived configurations without changing their numerical meaning.
+_ARCHIVED_ARM_ALIASES = {"legacy": "counteracting", "corrected": "reinforcing"}
 
 
 def structural_multiplier(arm: str) -> int:
     """Return the multiplier for the original trainer's structural field."""
+    arm = _ARCHIVED_ARM_ALIASES.get(arm, arm)
     if arm not in STRUCTURAL_MULTIPLIERS:
         raise ValueError(f"Unknown structural arm {arm!r}; choose {tuple(STRUCTURAL_MULTIPLIERS)}")
     return STRUCTURAL_MULTIPLIERS[arm]
@@ -18,7 +21,7 @@ def scale_structural_field(field: torch.Tensor, arm: str) -> torch.Tensor:
     """Change only the signed field, leaving saliency and all other terms intact."""
     multiplier = structural_multiplier(arm)
     if multiplier == 1:
-        return field  # Original tensor, no additional arithmetic in the legacy arm.
+        return field  # Original tensor, no additional arithmetic in the counteracting arm.
     if multiplier == -1:
         return -field
     return torch.zeros_like(field)  # Remove only the structural contribution.
