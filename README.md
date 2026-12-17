@@ -248,18 +248,18 @@ def ising_groups(self):
 
 These are illustrative attribute names for the custom model, not required names. All registered Bayesian linear layers must occur exactly once, adjacent group widths must be compatible, and the last group must be a single classifier. The final member of a parallel group supplies the representative for the existing LM recursion; all members contribute to its pooled structural field. The trainer works with module objects rather than hard-coded layer paths or parameter registration order. The declaration represents a grouped-chain approximation, not automatic inference of an arbitrary computational graph or a general residual-path curvature algorithm. The current dual-checkpoint implementation supports one non-DataParallel model.
 
-## Reproduction and tests
+## Testing and reproducibility
 
-The exact manuscript source is preserved at tag [`neural-networks-revision2-20261214`](https://github.com/msalem7777/Likelihood-guided-regularization-for-transformers/tree/neural-networks-revision2-20261214) (commit `508345e`). Use that tag for manuscript reproduction; use the default branch for the configurable trainer.
-
-The frozen `examples/p3_final_rerun.py` driver provides `--preflight`, `--run` and `--summarize` for the fixed experiment grid. Its `--help` lists the arguments. Select `--arms counteracting` when constructing the manuscript campaign. The paper's main two-block configurations and method-specific training budgets are distinct from the quick-start example. No experimental results, checkpoints or downloaded datasets are needed to use the code.
-
-Quick synthetic software checks on the current branch:
+A synthetic CPU smoke test verifies model compatibility, mask propagation,
+checkpoint restoration, and prediction across different transformer depths
+and custom architectures.
 
 ```bash
 python tests/smoke_ising_modules.py
-python tests/smoke_p3_final.py --device cpu
 ```
+
+The experimental implementation accompanying the manuscript is preserved at tag
+[`neural-networks-revision2-20261214`](https://github.com/msalem7777/Likelihood-guided-regularization-for-transformers/tree/neural-networks-revision2-20261214).
 
 ## Repository layout
 
@@ -273,8 +273,8 @@ python tests/smoke_p3_final.py --device cpu
 | `utils/ising_structure.py` | Structural sign and expected sparsity. |
 | `utils/dual_checkpoint.py` | Validation-selected and final-epoch inference states. |
 | `data_loader/` | Seeded train/validation/test partitioning. |
-| `examples/p3_final_rerun.py` | Fixed manuscript experiment driver. |
-| `tests/` | Synthetic smoke tests and numerical checks. |
+| `utils/ising_mask_utils.py` | Structural normalization and Gaussian sampling utilities for mask updates. |
+| `tests/smoke_ising_modules.py` | Synthetic model compatibility and training checks. |
 
 ## Citing
 

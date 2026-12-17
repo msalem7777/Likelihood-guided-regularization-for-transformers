@@ -30,7 +30,7 @@ from utils.ising_traversal import backward_ising_groups, pooled_structural_conne
 from utils.ising_structure import (
     expected_mask_sparsity, scale_structural_field, structural_multiplier,
 )
-from utils.p3_outgoing import normalization_axis, validate_likelihood_mode, sample_final_layer_noise
+from utils.ising_mask_utils import normalization_axis, validate_likelihood_mode, sample_final_layer_noise
 from utils.learning_rate import adjust_learning_rate
 from utils.metrics import metric, MAE, MSE, RMSE, MAPE, MSPE, LGLOSS, ACCRCY, multiclass_calibration_metrics
 from utils.sparse_vd import (

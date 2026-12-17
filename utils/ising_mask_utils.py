@@ -1,8 +1,8 @@
-"""Opt-in helpers for the outgoing-normalized P3 replication.
+"""Utility functions for likelihood-guided Ising mask updates.
 
-The original structural signs are configured in utils.ising_structure. These
-helpers do not modify the LM scores, Gaussian KL scaling, sigmoid, or mask
-finalization. The Gaussian sampling scale remains fixed throughout training.
+Provides structural normalization, likelihood-mode validation, and Gaussian
+weight perturbations for final-layer likelihood estimation. Structural
+interaction signs are configured in utils.ising_structure.
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def sample_final_layer_noise(layer, draws: int) -> torch.Tensor:
     does not change the Gaussian noise distribution. No bias noise is sampled.
     """
     if not layer.freeze_std:
-        raise ValueError("This experiment requires the fixed Bayesian weight scale")
+        raise ValueError("Final-layer Gaussian sampling requires a fixed Bayesian weight scale")
     sigma_q = math.exp(float(layer.posterior_log_std))
     if not math.isfinite(sigma_q) or sigma_q <= 0 or draws <= 0:
         raise ValueError("Gaussian sampling requires positive finite scale and draw count")
